@@ -20,3 +20,18 @@ this table.
 - stb_vorbis: build with `STB_VORBIS_NO_STDIO` and `STB_VORBIS_NO_PUSHDATA_API`. It decodes from
   memory, using a caller-supplied `stb_vorbis_alloc` arena.
 - dr_flac: header-only; define `DR_FLAC_IMPLEMENTATION` and `DR_FLAC_NO_STDIO` in one source file.
+
+## Symbol prefix
+
+The decoders' global symbols are renamed with a `beehive_` prefix by
+`beehive_prefix.h`, so a statically linked build cannot collide with the
+frontend's own copies (RetroArch carries stb_vorbis, dr_flac and, on some
+platforms, zstd). After updating anything here, regenerate it:
+
+    sh tools/make_prefix_h.sh
+
+`tests/check_symbols.sh` (run by `make -C tests check` and CI) fails if any
+global symbol from the Beehive objects lacks the prefix. zstd's
+`common/zstd_common.c` is not built: it holds only public wrappers, and its
+`#undef ZSTD_isError` would drop the prefix; `beehive_zstd.c` defines the two
+wrappers the core uses.

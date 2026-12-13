@@ -26,3 +26,5 @@ jobs:
         run: make -C libretro -j$(nproc) platform=win CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++
       - name: Build tests
         run: make -C tests CC=x86_64-w64-mingw32-gcc
+      - name: Check symbol prefixes
+        run: NM=x86_64-w64-mingw32-nm sh tests/check_symbols.sh .

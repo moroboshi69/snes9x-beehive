@@ -6,6 +6,8 @@
   build that lists this file needs nothing else.
  ***********************************************************************************/
 
+#include "beehive_prefix.h"	/* before any vendored code */
+
 #define ZSTD_DISABLE_ASM	1	/* portable C only: no x86-64 assembly */
 #define ZSTD_LEGACY_SUPPORT	0	/* no pre-1.0 frame formats */
 
@@ -14,8 +16,25 @@
 #include "deps/zstd/lib/common/error_private.c"
 #include "deps/zstd/lib/common/fse_decompress.c"
 #include "deps/zstd/lib/common/xxhash.c"
-#include "deps/zstd/lib/common/zstd_common.c"
 #include "deps/zstd/lib/decompress/huf_decompress.c"
 #include "deps/zstd/lib/decompress/zstd_ddict.c"
 #include "deps/zstd/lib/decompress/zstd_decompress.c"
 #include "deps/zstd/lib/decompress/zstd_decompress_block.c"
+
+/* zstd_common.c is left out: it holds only public wrappers, and its
+   #undef ZSTD_isError would drop the beehive_ prefix. The two that are
+   used (by beehive.c and the decoder) are defined here. */
+#undef ZSTD_isError
+#ifndef BEEHIVE_NO_PREFIX
+#define ZSTD_isError beehive_ZSTD_isError
+#endif
+unsigned ZSTD_isError (size_t code)
+{
+	return (ERR_isError(code));
+}
+
+ZSTD_ErrorCode ZSTD_getErrorCode (size_t code)
+{
+	return (ERR_getErrorCode(code));
+}
+

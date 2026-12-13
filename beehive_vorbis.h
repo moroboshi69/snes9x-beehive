@@ -7,6 +7,8 @@
 #ifndef _BEEHIVE_VORBIS_H_
 #define _BEEHIVE_VORBIS_H_
 
+#include "beehive_prefix.h"
+
 #define STB_VORBIS_NO_STDIO		/* tracks are decoded from memory */
 #define STB_VORBIS_NO_PUSHDATA_API
 #define STB_VORBIS_MAX_CHANNELS	2	/* MSU-1 audio is stereo */

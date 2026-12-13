@@ -29,7 +29,7 @@ static char json_peek (struct json_cur *c)
 	return ((c->p < c->end) ? *c->p : 0);
 }
 
-void json_init (struct json_cur *c, const char *text, size_t len)
+void beehive_json_init (struct json_cur *c, const char *text, size_t len)
 {
 	c->p     = text;
 	c->end   = text + len;
@@ -79,16 +79,16 @@ static int json_member (struct json_cur *c, char close)
 	return (1);
 }
 
-int json_object_begin (struct json_cur *c)
+int beehive_json_object_begin (struct json_cur *c)
 {
 	return (json_open(c, '{'));
 }
 
-int json_object_next (struct json_cur *c, char *key, size_t key_size)
+int beehive_json_object_next (struct json_cur *c, char *key, size_t key_size)
 {
 	if (!json_member(c, '}'))
 		return (0);
-	if (!json_read_string(c, key, key_size))
+	if (!beehive_json_read_string(c, key, key_size))
 		return (0);
 	if (json_peek(c) != ':')
 		return (json_fail(c));
@@ -96,12 +96,12 @@ int json_object_next (struct json_cur *c, char *key, size_t key_size)
 	return (1);
 }
 
-int json_array_begin (struct json_cur *c)
+int beehive_json_array_begin (struct json_cur *c)
 {
 	return (json_open(c, '['));
 }
 
-int json_array_next (struct json_cur *c)
+int beehive_json_array_next (struct json_cur *c)
 {
 	return (json_member(c, ']'));
 }
@@ -156,7 +156,7 @@ static int json_u4 (struct json_cur *c, unsigned long *out)
 	return (1);
 }
 
-int json_read_string (struct json_cur *c, char *out, size_t out_size)
+int beehive_json_read_string (struct json_cur *c, char *out, size_t out_size)
 {
 	size_t	n = 0;
 
@@ -226,7 +226,7 @@ int json_read_string (struct json_cur *c, char *out, size_t out_size)
 	return (1);
 }
 
-int json_read_uint (struct json_cur *c, uint64_t *out)
+int beehive_json_read_uint (struct json_cur *c, uint64_t *out)
 {
 	uint64_t	v = 0;
 	int		digits = 0;
@@ -297,7 +297,7 @@ static int json_skip_number (struct json_cur *c)
 	return (1);
 }
 
-int json_skip_value (struct json_cur *c)
+int beehive_json_skip_value (struct json_cur *c)
 {
 	char	ch;
 
@@ -308,7 +308,7 @@ int json_skip_value (struct json_cur *c)
 	{
 		case '{':
 		{
-			if (!json_object_begin(c))
+			if (!beehive_json_object_begin(c))
 				return (0);
 			/* Keys can be any length, so skip them as plain string values
 			   instead of reading them into a buffer. */
@@ -316,20 +316,20 @@ int json_skip_value (struct json_cur *c)
 			{
 				if (!json_member(c, '}'))
 					return (!c->err);
-				if (!json_skip_value(c))	/* key: a string */
+				if (!beehive_json_skip_value(c))	/* key: a string */
 					return (0);
 				if (json_peek(c) != ':')
 					return (json_fail(c));
 				c->p++;
-				if (!json_skip_value(c))
+				if (!beehive_json_skip_value(c))
 					return (0);
 			}
 		}
 		case '[':
-			if (!json_array_begin(c))
+			if (!beehive_json_array_begin(c))
 				return (0);
-			while (json_array_next(c))
-				if (!json_skip_value(c))
+			while (beehive_json_array_next(c))
+				if (!beehive_json_skip_value(c))
 					return (0);
 			return (!c->err);
 		case '"':
@@ -356,7 +356,7 @@ int json_skip_value (struct json_cur *c)
 	}
 }
 
-int json_at_end (struct json_cur *c)
+int beehive_json_at_end (struct json_cur *c)
 {
 	return (!c->err && json_peek(c) == 0 && c->p == c->end);
 }

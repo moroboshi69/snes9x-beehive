@@ -29,6 +29,7 @@ beehive_test$(EXE): bh_vorbis_fixture.h
 check: all
 	./overclock_test$(EXE) $(CORE)
 	./beehive_test$(EXE) $(CORE)
+	sh check_symbols.sh ..
 
 clean:
 	rm -f overclock_test overclock_test.exe beehive_test beehive_test.exe

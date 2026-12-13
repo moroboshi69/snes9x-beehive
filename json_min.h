@@ -10,12 +10,12 @@
 
       struct json_cur c;
       char key[32];
-      json_init(&c, text, len);
-      if (json_object_begin(&c))
-          while (json_object_next(&c, key, sizeof(key)))
+      beehive_json_init(&c, text, len);
+      if (beehive_json_object_begin(&c))
+          while (beehive_json_object_next(&c, key, sizeof(key)))
           {
-              if (!strcmp(key, "a"))      json_read_uint(&c, &a);
-              else                        json_skip_value(&c);
+              if (!strcmp(key, "a"))      beehive_json_read_uint(&c, &a);
+              else                        beehive_json_skip_value(&c);
           }
       if (c.err) ...
 
@@ -43,26 +43,26 @@ struct json_cur
 	int		 depth;
 };
 
-void json_init (struct json_cur *c, const char *text, size_t len);
+void beehive_json_init (struct json_cur *c, const char *text, size_t len);
 
 /* Objects: begin consumes '{'. next reads the following key and the ':' after
    it, leaving the cursor on the value; it returns 0 when the object ends. */
-int  json_object_begin (struct json_cur *c);
-int  json_object_next  (struct json_cur *c, char *key, size_t key_size);
+int  beehive_json_object_begin (struct json_cur *c);
+int  beehive_json_object_next  (struct json_cur *c, char *key, size_t key_size);
 
 /* Arrays: begin consumes '['. next returns 1 with the cursor on the next
    element, or 0 when the array ends. */
-int  json_array_begin (struct json_cur *c);
-int  json_array_next  (struct json_cur *c);
+int  beehive_json_array_begin (struct json_cur *c);
+int  beehive_json_array_next  (struct json_cur *c);
 
 /* Values. Each reads one value at the cursor and returns 1, or sets err. A
    string longer than out_size - 1 is an error rather than a silent cut. */
-int  json_read_string (struct json_cur *c, char *out, size_t out_size);
-int  json_read_uint   (struct json_cur *c, uint64_t *out);
-int  json_skip_value  (struct json_cur *c);
+int  beehive_json_read_string (struct json_cur *c, char *out, size_t out_size);
+int  beehive_json_read_uint   (struct json_cur *c, uint64_t *out);
+int  beehive_json_skip_value  (struct json_cur *c);
 
 /* True once the whole text has been consumed (only whitespace left). */
-int  json_at_end (struct json_cur *c);
+int  beehive_json_at_end (struct json_cur *c);
 
 #ifdef __cplusplus
 }
