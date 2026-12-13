@@ -30,6 +30,7 @@ extern "C" { extern uint8 TileMode7Hires; extern uint8 TileMode7HiresBilinear; }
 #include <sys/types.h>
 #include <fcntl.h>
 #include "filter/snes_ntsc.h"
+#include "beehive.h"
 
 static void reset_button_cache(void);
 
@@ -62,6 +63,10 @@ uint16 *screen_buffer = NULL;
 
 char g_rom_dir[1024];
 char g_basename[1024];
+
+/* The loaded .hive, if the content is one. MSU-1 reads its companion files
+   from it while it is active (see beehive.h). */
+static struct beehive g_hive;
 
 bool g_geometry_update = false;
 
@@ -221,6 +226,15 @@ void retro_set_environment(retro_environment_t cb)
        object is excluded from the archive (see Makefile.common).
     */
 #endif
+
+    /* .hive packs hold an MSU-1 game's whole media set (often 100 MB+),
+       so ask for the path instead of having the frontend read the file
+       into memory. Plain ROMs keep loading from memory. */
+    static const struct retro_system_content_info_override content_overrides[] = {
+        { "hive", true, false },
+        { NULL, false, false }
+    };
+    cb(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void*)content_overrides);
 
     static const struct retro_subsystem_memory_info multi_a_memory[] = {
         { "srm", RETRO_MEMORY_SNES_SUFAMI_TURBO_A_RAM },
@@ -1101,7 +1115,7 @@ void retro_get_system_info(struct retro_system_info *info)
 #define GIT_VERSION ""
 #endif
     info->library_version = VERSION GIT_VERSION;
-    info->valid_extensions = "smc|sfc|swc|fig|bs|st";
+    info->valid_extensions = "smc|sfc|swc|fig|bs|st|hive";
     info->need_fullpath = false;
     info->block_extract = false;
 }
@@ -1503,14 +1517,83 @@ static void msu1_latch_playback_rate(void)
     msu1_enh_running      = false;
 }
 
+/* Loads the ROM out of a .hive and makes the hive the MSU-1 media source.
+   Returns -1 if the content isn't a hive, else whether the ROM loaded. */
+static int load_hive(const char *path)
+{
+    char     err[256];
+    uint8_t *rom;
+    uint32_t len;
+    bool     loaded;
+    int      result = beehive_open(&g_hive, path, err, sizeof(err));
+
+    if (result == BEEHIVE_NOT_A_HIVE)
+        return -1;
+    if (result != BEEHIVE_OK)
+    {
+        if (log_cb)
+            log_cb(RETRO_LOG_ERROR, "[Beehive] %s: %s\n", path, err);
+        return 0;
+    }
+
+    rom = beehive_read_rom(&g_hive, &len);
+    if (!rom)
+    {
+        if (log_cb)
+            log_cb(RETRO_LOG_ERROR, "[Beehive] %s: can't read the ROM\n", path);
+        beehive_close(&g_hive);
+        return 0;
+    }
+
+    if (log_cb)
+    {
+        int unsupported = beehive_unsupported_tracks(&g_hive);
+
+        log_cb(RETRO_LOG_INFO, "[Beehive] %s: \"%s\", %d track(s)%s\n", path,
+               g_hive.title[0] ? g_hive.title : "untitled", g_hive.track_count,
+               g_hive.has_data ? " and a data file" : "");
+        if (unsupported)
+            log_cb(RETRO_LOG_WARN, "[Beehive] %d track(s) use a codec this build can't play yet; they will be silent\n",
+                   unsupported);
+        if (g_hive.has_data && !beehive_data_supported(&g_hive))
+            log_cb(RETRO_LOG_WARN, "[Beehive] the data file uses a codec this build can't read yet\n");
+    }
+
+    /* Saves and companion-file lookups use the hive's own name and folder,
+       so game.hive keeps game.srm next to it and a loose game-N.pcm beside
+       it still overrides that track. */
+    extract_basename(g_basename, path, sizeof(g_basename));
+    extract_directory(g_rom_dir, path, sizeof(g_rom_dir));
+
+    /* Active before LoadROMMem: InitROM asks MSU-1 whether media exists. */
+    beehive_set_active(&g_hive);
+    loaded = Memory.LoadROMMem(rom, len, g_basename);
+    free(rom);
+
+    if (!loaded)
+        beehive_close(&g_hive);
+    return loaded ? 1 : 0;
+}
+
 bool retro_load_game(const struct retro_game_info *game)
 {
+    int hive_result = -1;
+
     init_descriptors();
 
     update_variables();
     update_overclock(false);
 
-    if(game->data == NULL && game->size == 0 && game->path != NULL)
+    beehive_close(&g_hive);
+
+    /* A hive is recognised by content. Frontends that ignore the content
+       info override still pass the path alongside the data. */
+    if (game->path != NULL)
+        hive_result = load_hive(game->path);
+
+    if (hive_result >= 0)
+        rom_loaded = hive_result == 1;
+    else if(game->data == NULL && game->size == 0 && game->path != NULL)
         rom_loaded = Memory.LoadROM(game->path);
     else
     {
@@ -1708,7 +1791,9 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info *i
 }
 
 void retro_unload_game(void)
-{}
+{
+    beehive_close(&g_hive);
+}
 
 static void map_buttons();
 

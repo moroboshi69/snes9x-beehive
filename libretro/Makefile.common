@@ -11,6 +11,8 @@ endif
 SOURCES_C   := $(CORE_DIR)/c4emu.c \
 	       $(CORE_DIR)/msu1.c \
 	       $(CORE_DIR)/zipfile.c \
+	       $(CORE_DIR)/beehive.c \
+	       $(CORE_DIR)/json_min.c \
 	       $(CORE_DIR)/srtc.c \
 	       $(CORE_DIR)/obc1.c \
 	       $(CORE_DIR)/bsflash.c \

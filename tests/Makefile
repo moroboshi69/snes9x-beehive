@@ -1,7 +1,11 @@
 # Regression tests for the libretro core. "make check" builds them and
 # runs them against CORE.
 
-CORE   ?= ../libretro/snes9x_libretro.so
+ifeq ($(shell uname -s 2>/dev/null),Darwin)
+   CORE ?= ../libretro/snes9x_libretro.dylib
+else
+   CORE ?= ../libretro/snes9x_libretro.so
+endif
 CFLAGS ?= -O2
 CFLAGS += -std=c89 -Wall -Wextra -Werror -Wdeclaration-after-statement -I../libretro
 
@@ -13,7 +17,7 @@ else
    LIBS := -ldl
 endif
 
-TESTS := overclock_test$(EXE)
+TESTS := overclock_test$(EXE) beehive_test$(EXE)
 
 all: $(TESTS)
 
@@ -22,8 +26,9 @@ all: $(TESTS)
 
 check: all
 	./overclock_test$(EXE) $(CORE)
+	./beehive_test$(EXE) $(CORE)
 
 clean:
-	rm -f overclock_test overclock_test.exe
+	rm -f overclock_test overclock_test.exe beehive_test beehive_test.exe
 
 .PHONY: all check clean

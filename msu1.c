@@ -18,6 +18,7 @@
 #include "msu1.h"
 #include <streams/file_stream.h>
 #include "zipfile.h"
+#include "beehive.h"
 
 /* The instance lives in globals.cpp with the other chip state, as in the
    msu1.cpp this replaces. */
@@ -40,6 +41,7 @@ static struct msu1_src	audioSrc;
 
 static uint8_t msu1_src_open (struct msu1_src *src, const char *loose_path,
                               const char *pack_path, const char *suffix);
+static uint8_t msu1_src_open_hive (struct msu1_src *src, int entry);
 static void    msu1_src_close (struct msu1_src *src);
 static uint32_t msu1_src_read (struct msu1_src *src, uint32_t offset, uint8_t *out, uint32_t len);
 
@@ -138,6 +140,29 @@ static uint8_t msu1_src_open (struct msu1_src *src, const char *loose_path,
 	return (FALSE);
 }
 
+/* Open one stored entry of the active .hive. Stored entries are a plain byte
+   range of the file, so this reuses the pack reader: a .hive is a zip, and an
+   uncompressed track inside it is an ordinary MSU-1 .pcm. Compressed codecs
+   (FLAC, Vorbis, zstd) get their own readers in later milestones. */
+static uint8_t msu1_src_open_hive (struct msu1_src *src, int entry)
+{
+	struct beehive	*hv = beehive_active();
+
+	msu1_src_close(src);
+	if (!hv || entry < 0)
+		return (FALSE);
+	if (!zip_archive_open(&src->pack_ar, hv->path))
+		return (FALSE);
+	if (zip_file_open(&src->pack, &src->pack_ar, entry))
+	{
+		src->packed = TRUE;
+		src->size   = zip_file_size(&src->pack);
+		return (TRUE);
+	}
+	zip_archive_close(&src->pack_ar);
+	return (FALSE);
+}
+
 static void msu1_src_close (struct msu1_src *src)
 {
 	if (src->loose)
@@ -208,6 +233,14 @@ static uint8_t msu1_open_data (void)
 			return (TRUE);
 	}
 
+	/* Last: the data file inside the loaded .hive. */
+	{
+		struct beehive	*hv = beehive_active();
+
+		if (hv && beehive_data_supported(hv))
+			return (msu1_src_open_hive(&dataSrc, hv->data_entry));
+	}
+
 	return (FALSE);
 }
 
@@ -228,7 +261,21 @@ static uint8_t msu1_open_track (unsigned track)
 
 	msu1_pack_path(pack, sizeof(pack));
 
-	return (msu1_src_open(&audioSrc, path, pack, suffix));
+	if (msu1_src_open(&audioSrc, path, pack, suffix))
+		return (TRUE);
+
+	/* Last: the track inside the loaded .hive. A loose file or .msu1 pack
+	   entry above still wins, so one track can be swapped without
+	   rebuilding the hive. */
+	{
+		struct beehive			*hv = beehive_active();
+		const struct beehive_track	*t  = hv ? beehive_find_track(hv, track) : NULL;
+
+		if (t && t->codec == BEEHIVE_CODEC_PCM)
+			return (msu1_src_open_hive(&audioSrc, t->entry));
+	}
+
+	return (FALSE);
 }
 
 /* Discard the interpolator's in-flight frame pair and phase. Called on every
@@ -344,6 +391,15 @@ void S9xMSU1SetROMPath (const char *rom_path)
 
 uint8_t S9xMSU1ROMExists (void)
 {
+	/* A loaded .hive is an MSU-1 game by definition, even if this build
+	   can't decode some of its media yet. */
+	{
+		struct beehive	*hv = beehive_active();
+
+		if (hv && (hv->has_data || hv->track_count > 0))
+			return (TRUE);
+	}
+
 	if (msu1_open_data())
 	{
 		msu1_src_close(&dataSrc);
