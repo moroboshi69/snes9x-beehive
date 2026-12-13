@@ -1545,18 +1545,41 @@ static int load_hive(const char *path)
         return 0;
     }
 
-    if (log_cb)
     {
-        int unsupported = beehive_unsupported_tracks(&g_hive);
+        int  unsupported = beehive_unsupported_tracks(&g_hive);
+        bool data_bad    = g_hive.has_data && !beehive_data_supported(&g_hive);
 
-        log_cb(RETRO_LOG_INFO, "[Beehive] %s: \"%s\", %d track(s)%s\n", path,
-               g_hive.title[0] ? g_hive.title : "untitled", g_hive.track_count,
-               g_hive.has_data ? " and a data file" : "");
-        if (unsupported)
-            log_cb(RETRO_LOG_WARN, "[Beehive] %d track(s) use a codec this build can't play yet; they will be silent\n",
-                   unsupported);
-        if (g_hive.has_data && !beehive_data_supported(&g_hive))
-            log_cb(RETRO_LOG_WARN, "[Beehive] the data file uses a codec this build can't read yet\n");
+        if (log_cb)
+        {
+            log_cb(RETRO_LOG_INFO, "[Beehive] %s: \"%s\", %d track(s)%s\n", path,
+                   g_hive.title[0] ? g_hive.title : "untitled", g_hive.track_count,
+                   g_hive.has_data ? " and a data file" : "");
+            if (unsupported)
+                log_cb(RETRO_LOG_WARN, "[Beehive] %d track(s) use a codec this build can't play yet; the game will report them missing\n",
+                       unsupported);
+            if (data_bad)
+                log_cb(RETRO_LOG_WARN, "[Beehive] the data file uses a codec this build can't read yet\n");
+        }
+
+        /* Most MSU-1 games quietly fall back to their original music when
+           a track is missing, so say it on screen too: otherwise the pack
+           just seems not to work. */
+        if (unsupported || data_bad)
+        {
+            static char         text[160];
+            struct retro_message msg;
+
+            if (unsupported)
+                snprintf(text, sizeof(text),
+                         "Beehive: %d of %d MSU-1 tracks use a codec this core can't play yet",
+                         unsupported, g_hive.track_count);
+            else
+                snprintf(text, sizeof(text),
+                         "Beehive: this core can't read the pack's compressed MSU-1 data file yet");
+            msg.msg    = text;
+            msg.frames = 600;
+            environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
+        }
     }
 
     /* Saves and companion-file lookups use the hive's own name and folder,

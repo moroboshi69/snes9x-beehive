@@ -39,6 +39,7 @@
 #define BROKEN_PATH   "./bh_broken.hive"
 #define LOOSE_PATH    "./bh_test-1.pcm"
 #define PLAIN_PATH    "./bh_plain.sfc"
+#define FUTURE_PATH   "./bh_future.hive"
 
 static int failures = 0;
 
@@ -61,6 +62,7 @@ static struct
 /* ---- frontend callbacks ------------------------------------------------ */
 
 static int     need_fullpath_hive = 0;
+static char    last_message[256];
 static long    audio_frames;
 static int     audio_min_l, audio_max_l, audio_min_r, audio_max_r;
 
@@ -80,6 +82,12 @@ static bool env_cb(unsigned cmd, void *data)
       case RETRO_ENVIRONMENT_GET_VARIABLE:
          ((struct retro_variable*)data)->value = NULL;
          return false;
+      case RETRO_ENVIRONMENT_SET_MESSAGE:
+      {
+         const struct retro_message *m = (const struct retro_message*)data;
+         strncpy(last_message, m->msg ? m->msg : "", sizeof(last_message) - 1);
+         return true;
+      }
       case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
          return true;
       default:
@@ -362,7 +370,9 @@ static void zip_end(struct zip_out *z)
    fclose(z->f);
 }
 
-static void hive_write(const char *path, int version)
+/* track_codec "pcm" stores a real track; anything else stores a stand-in
+   entry under that codec name, for codecs this core can't decode. */
+static void hive_write(const char *path, int version, const char *track_codec)
 {
    static unsigned char rom[ROM_SIZE];
    static unsigned char data[DATA_SIZE];
@@ -385,9 +395,9 @@ static void hive_write(const char *path, int version)
       "  \"data\": { \"path\": \"data.msu\", \"codec\": \"raw\", \"size\": %d, \"sha1\": \"unused\" },\n"
       "  \"future_field\": { \"nested\": [1, 2.5e3, true, null, \"x\"] },\n"
       "  \"tracks\": [\n"
-      "    { \"number\": 1, \"path\": \"tracks/1.pcm\", \"codec\": \"pcm\", \"samples\": %d, \"loop\": 0 }\n"
+      "    { \"number\": 1, \"path\": \"tracks/1.pcm\", \"codec\": \"%s\", \"samples\": %d, \"loop\": 0 }\n"
       "  ]\n"
-      "}\n", version, DATA_SIZE, TRACK_FRAMES);
+      "}\n", version, DATA_SIZE, track_codec, TRACK_FRAMES);
 
    zip_begin(&z, path);
    zip_add(&z, "manifest.json", (const unsigned char*)manifest, (unsigned long)strlen(manifest));
@@ -507,8 +517,9 @@ int main(int argc, char **argv)
       return 1;
    }
 
-   hive_write(HIVE_PATH, 1);
-   hive_write(BROKEN_PATH, 99);
+   hive_write(HIVE_PATH, 1, "pcm");
+   hive_write(BROKEN_PATH, 99, "pcm");
+   hive_write(FUTURE_PATH, 1, "vorbis");
    remove(LOOSE_PATH);
 
    core_open(argv[1]);
@@ -523,7 +534,9 @@ int main(int argc, char **argv)
    check(need_fullpath_hive, "core asks for the path of .hive content");
 
    /* The frontend honours the override: path only. */
+   last_message[0] = '\0';
    check(load(HIVE_PATH, NULL, 0), "hive loads by path");
+   check(last_message[0] == '\0', "no warning on screen for a playable hive");
    check_hive_session("path only");
    core.unload_game();
 
@@ -549,6 +562,18 @@ int main(int argc, char **argv)
    core.unload_game();
    remove(LOOSE_PATH);
 
+   /* A track in a codec this build can't decode: the game sees it missing
+      (and typically falls back to its own music), and the player is told
+      on screen why. */
+   last_message[0] = '\0';
+   check(load(FUTURE_PATH, NULL, 0), "hive with an undecodable track still loads");
+   run_frames(2);
+   check(msu1_mapped() && (wram[0x09] & 0x08) != 0,
+         "undecodable track reports audio error to the game");
+   check(strstr(last_message, "1 of 1 MSU-1 tracks") != NULL,
+         "undecodable track is reported on screen");
+   core.unload_game();
+
    /* A pack from a newer format version is refused, not half-loaded. */
    check(!load(BROKEN_PATH, NULL, 0), "unknown format version is refused");
 
@@ -566,6 +591,7 @@ int main(int argc, char **argv)
    core.deinit();
    remove(HIVE_PATH);
    remove(BROKEN_PATH);
+   remove(FUTURE_PATH);
 
    if (failures)
    {
