@@ -43,7 +43,8 @@ struct beehive_data
 	uint32_t	 frames;
 	uint32_t	*d_off;
 	uint32_t	*c_off;
-	uint8_t		*cbuf;		/* one compressed frame */
+	const uint8_t	*src;		/* the entry in the mapped file, or NULL */
+	uint8_t		*cbuf;		/* one compressed frame, when not mapped */
 	uint8_t		*frame;		/* the decoded frame */
 	long		 cached;	/* frame index held in `frame`, or -1 */
 	void		*dctx_mem;
@@ -78,8 +79,9 @@ struct beehive_audio
 	uint8_t				 measuring;	/* count, serve from malloc */
 	size_t				 arena_peak;
 
-	/* stb_vorbis decodes from memory: the whole compressed track is read
-	   into ogg when it opens, and decoded in varena. */
+	/* stb_vorbis decodes from memory: from the mapped file, or else the
+	   whole compressed track is read into ogg when it opens. It decodes in
+	   varena. */
 	uint8_t				*ogg;
 	uint32_t			 ogg_size;
 	char				*varena;
@@ -376,6 +378,28 @@ static uint32_t rd_le32 (const uint8_t *p)
 	        ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
 }
 
+static int mapping_enabled = 1;
+
+void beehive_set_mapping (int enabled)
+{
+	mapping_enabled = enabled;
+}
+
+/* A stored entry's bytes in the mapped file, or NULL (not mapped, not
+   stored, or not inside the file). */
+static const uint8_t *entry_bytes (const struct beehive *hv, int entry)
+{
+	const struct zip_entry	*e;
+
+	if (!hv->map.base || entry < 0 || entry >= hv->ar.count)
+		return (NULL);
+	e = &hv->ar.entries[entry];
+	if (e->method != ZIP_METHOD_STORE || e->comp_size != e->uncomp_size ||
+	    e->data_off > hv->map.size || e->comp_size > hv->map.size - e->data_off)
+		return (NULL);
+	return (hv->map.base + e->data_off);
+}
+
 static void data_free (struct beehive_data *d)
 {
 	if (!d)
@@ -468,9 +492,10 @@ static int data_open_zstd (struct beehive *hv, struct beehive_data *d,
 
 	ws          = ZSTD_estimateDCtxSize();
 	d->dctx_mem = malloc(ws);
-	d->cbuf     = (uint8_t *) malloc(max_c ? max_c : 1);
+	d->src      = entry_bytes(hv, hv->data_entry);
+	d->cbuf     = d->src ? NULL : (uint8_t *) malloc(max_c ? max_c : 1);
 	d->frame    = (uint8_t *) malloc(max_d ? max_d : 1);
-	if (!d->dctx_mem || !d->cbuf || !d->frame)
+	if (!d->dctx_mem || (!d->src && !d->cbuf) || !d->frame)
 		return (set_err(err, err_size, "out of memory"), 0);
 	/* A static context lives in the workspace given here and never
 	   allocates afterwards. */
@@ -516,16 +541,23 @@ static int data_open (struct beehive *hv, char *err, size_t err_size)
 /* Decodes frame i into d->frame unless it is already there. */
 static int data_load_frame (struct beehive_data *d, uint32_t i)
 {
-	uint32_t	c_len = d->c_off[i + 1] - d->c_off[i];
-	uint32_t	d_len = d->d_off[i + 1] - d->d_off[i];
-	size_t		got;
+	uint32_t	 c_len = d->c_off[i + 1] - d->c_off[i];
+	uint32_t	 d_len = d->d_off[i + 1] - d->d_off[i];
+	const uint8_t	*c;
+	size_t		 got;
 
 	if (d->cached == (long) i)
 		return (1);
 	d->cached = -1;
-	if (zip_file_read(&d->zf, d->c_off[i], d->cbuf, c_len) != c_len)
-		return (0);
-	got = ZSTD_decompressDCtx(d->dctx, d->frame, d_len, d->cbuf, c_len);
+	if (d->src)
+		c = d->src + d->c_off[i];	/* in place: seek table sums checked at open */
+	else
+	{
+		if (zip_file_read(&d->zf, d->c_off[i], d->cbuf, c_len) != c_len)
+			return (0);
+		c = d->cbuf;
+	}
+	got = ZSTD_decompressDCtx(d->dctx, d->frame, d_len, c, c_len);
 	if (ZSTD_isError(got) || got != d_len)
 		return (0);
 	d->cached = (long) i;
@@ -696,16 +728,23 @@ static int audio_start (struct beehive *hv, struct beehive_audio *a, const struc
 
 	if (t->codec == BEEHIVE_CODEC_VORBIS)
 	{
-		int err;
+		const uint8_t	*bytes = entry_bytes(hv, t->entry);
+		int		 err;
 
-		if (a->size > a->ogg_size ||
-		    zip_file_read(&a->zf, 0, a->ogg, a->size) != a->size)
+		if (!bytes)
 		{
-			zip_file_close(&a->zf);
-			return (0);
+			if (a->size > a->ogg_size ||
+			    zip_file_read(&a->zf, 0, a->ogg, a->size) != a->size)
+			{
+				zip_file_close(&a->zf);
+				return (0);
+			}
+			bytes = a->ogg;
 		}
 		zip_file_close(&a->zf);
-		a->vorb = stb_vorbis_open_memory(a->ogg, (int) a->size, &err,
+		if (a->size > 0x7FFFFFFF)
+			return (0);
+		a->vorb = stb_vorbis_open_memory(bytes, (int) a->size, &err,
 		                                 a->measuring ? NULL : &a->valloc);
 		return (a->vorb != NULL);
 	}
@@ -804,7 +843,9 @@ static int audio_setup (struct beehive *hv, char *err, size_t err_size)
 		if (!is_compressed(t))
 			continue;
 		any = 1;
-		if (t->codec == BEEHIVE_CODEC_VORBIS && zip_file_open(&zf, &hv->ar, t->entry))
+		/* The bytes buffer is only for tracks not read in place. */
+		if (t->codec == BEEHIVE_CODEC_VORBIS && !entry_bytes(hv, t->entry) &&
+		    zip_file_open(&zf, &hv->ar, t->entry))
 		{
 			if (zip_file_size(&zf) > ogg_max)
 				ogg_max = zip_file_size(&zf);
@@ -1019,6 +1060,8 @@ int beehive_open (struct beehive *hv, const char *path, char *err, size_t err_si
 	}
 
 	strcpy(hv->path, path);
+	if (mapping_enabled)
+		beehive_map_open(&hv->map, path);	/* failing is fine: zip reads */
 	hv->is_open = 1;
 	result = parse_manifest(hv, (const char *) manifest, len, err, err_size);
 	free(manifest);
@@ -1045,6 +1088,7 @@ void beehive_close (struct beehive *hv)
 	audio_free(hv->audio);
 	if (hv->is_open)
 		zip_archive_close(&hv->ar);
+	beehive_map_close(&hv->map);
 	free(hv->tracks);
 	memset(hv, 0, sizeof(*hv));
 	hv->rom_entry  = -1;

@@ -673,6 +673,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "enabled"
    },
    {
+      "snes9x_beehive_mmap",
+      "Beehive: Read Packs In Place",
+      NULL,
+      "Memory-map .hive packs so compressed MSU-1 tracks and data are decoded straight from the file. Track changes then never wait on a large read. Disable only if a pack fails to play on a platform where mapping misbehaves; packs are then read into buffers. Takes effect on the next content load.",
+      NULL,
+      NULL,
+      {
+         { "enabled",  NULL },
+         { "disabled", NULL },
+         { NULL, NULL },
+      },
+      "enabled"
+   },
+   {
       "snes9x_show_advanced_av_settings",
       "Show Advanced Audio/Video Settings",
       NULL,

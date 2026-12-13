@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -98,6 +99,20 @@ static struct
 
 static int     need_fullpath_hive = 0;
 static char    last_message[256];
+static char    last_hive_log[512];       /* the core's "[Beehive] <path>: ..." line */
+static const char *opt_mmap = NULL;      /* snes9x_beehive_mmap, NULL = default */
+
+static void log_cb(enum retro_log_level level, const char *fmt, ...)
+{
+   char    line[512];
+   va_list ap;
+   (void)level;
+   va_start(ap, fmt);
+   vsprintf(line, fmt, ap);   /* C89 has no vsnprintf; core lines are short */
+   va_end(ap);
+   if (!strncmp(line, "[Beehive] ", 10) && strstr(line, ".hive: "))
+      strcpy(last_hive_log, line);
+}
 static long    audio_frames;
 static unsigned long audio_hash;
 static int     audio_min_l, audio_max_l, audio_min_r, audio_max_r;
@@ -116,8 +131,19 @@ static bool env_cb(unsigned cmd, void *data)
          return true;
       }
       case RETRO_ENVIRONMENT_GET_VARIABLE:
-         ((struct retro_variable*)data)->value = NULL;
+      {
+         struct retro_variable *v = (struct retro_variable*)data;
+         v->value = NULL;
+         if (opt_mmap && !strcmp(v->key, "snes9x_beehive_mmap"))
+         {
+            v->value = opt_mmap;
+            return true;
+         }
          return false;
+      }
+      case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+         ((struct retro_log_callback*)data)->log = log_cb;
+         return true;
       case RETRO_ENVIRONMENT_SET_MESSAGE:
       {
          const struct retro_message *m = (const struct retro_message*)data;
@@ -843,12 +869,21 @@ int main(int argc, char **argv)
 
    /* The data file in zstd's seekable format reads the same bytes. */
    check(load(ZSTD_PATH, NULL, 0), "hive with a zstd data file loads");
+   check(strstr(last_hive_log, "memory-mapped") != NULL, "zstd hive is read in place");
    check_hive_session("zstd data");
    core.unload_game();
 
+   /* And through buffers, with mapping switched off. */
+   opt_mmap = "disabled";
+   check(load(ZSTD_PATH, NULL, 0), "zstd hive loads with mapping off");
+   check(strstr(last_hive_log, "read through buffers") != NULL, "mapping off is honoured");
+   check_hive_session("zstd data, buffered");
+   core.unload_game();
+   opt_mmap = NULL;
+
    /* Loops and save states, then FLAC against the same track as PCM. */
    {
-      unsigned long pcm_hash, flac_hash;
+      unsigned long pcm_hash, flac_hash, vorbis_hash;
 
       check(load(SPLIT_PCM, NULL, 0), "split-track PCM hive loads");
       pcm_hash = split_session("PCM");
@@ -865,8 +900,17 @@ int main(int argc, char **argv)
       last_message[0] = '\0';
       check(load(SPLIT_VORBIS, NULL, 0), "split-track Vorbis hive loads");
       check(last_message[0] == '\0', "no warning on screen for a Vorbis hive");
-      split_session("Vorbis");
+      check(strstr(last_hive_log, "memory-mapped") != NULL, "Vorbis hive is read in place");
+      vorbis_hash = split_session("Vorbis");
       core.unload_game();
+
+      opt_mmap = "disabled";
+      check(load(SPLIT_VORBIS, NULL, 0), "Vorbis hive loads with mapping off");
+      check(strstr(last_hive_log, "read through buffers") != NULL, "Vorbis hive is read through buffers");
+      check(split_session("Vorbis, buffered") == vorbis_hash,
+            "Vorbis output is the same either way");
+      core.unload_game();
+      opt_mmap = NULL;
    }
 
    /* A damaged seek table is refused at load rather than feeding the game

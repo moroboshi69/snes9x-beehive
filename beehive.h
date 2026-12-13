@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "zipfile.h"
+#include "beehive_map.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -56,6 +57,7 @@ struct beehive
 	char			 path[4096];
 	struct zip_archive	 ar;
 	uint8_t			 is_open;
+	struct beehive_map	 map;		/* the whole file, when mapped */
 
 	int			 rom_entry;
 
@@ -113,6 +115,12 @@ uint32_t beehive_data_read (struct beehive *hv, uint32_t offset, uint8_t *out, u
 int      beehive_track_open  (struct beehive *hv, const struct beehive_track *t);
 void     beehive_track_close (struct beehive *hv);
 uint32_t beehive_track_read  (struct beehive *hv, uint32_t offset, uint8_t *out, uint32_t len);
+
+/* Whether beehive_open maps the file (default TRUE). Off, compressed tracks
+   and data frames are read through the zip reader into buffers sized at
+   open; the frontend's option exists for platforms where mapping misbehaves,
+   and lets the tests cover both paths. */
+void     beehive_set_mapping (int enabled);
 
 /* The hive MSU-1 reads companion files from, or NULL. Set by the libretro
    layer around content load/unload. */

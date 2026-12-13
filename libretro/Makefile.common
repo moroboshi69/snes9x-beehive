@@ -16,6 +16,7 @@ SOURCES_C   := $(CORE_DIR)/c4emu.c \
 	       $(CORE_DIR)/beehive_zstd.c \
 	       $(CORE_DIR)/beehive_flac.c \
 	       $(CORE_DIR)/beehive_vorbis.c \
+	       $(CORE_DIR)/beehive_map.c \
 	       $(CORE_DIR)/srtc.c \
 	       $(CORE_DIR)/obc1.c \
 	       $(CORE_DIR)/bsflash.c \

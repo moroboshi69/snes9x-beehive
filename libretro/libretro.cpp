@@ -445,6 +445,11 @@ static void update_variables(void)
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
         msu1_enhanced_pref = !strcmp(var.value, "enabled");
 
+    var.key = "snes9x_beehive_mmap";
+    var.value = NULL;
+    beehive_set_mapping(!(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value &&
+                          !strcmp(var.value, "disabled")));
+
     var.key = "snes9x_mode7_hires";
     var.value = NULL;
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
@@ -1551,9 +1556,10 @@ static int load_hive(const char *path)
 
         if (log_cb)
         {
-            log_cb(RETRO_LOG_INFO, "[Beehive] %s: \"%s\", %d track(s)%s\n", path,
+            log_cb(RETRO_LOG_INFO, "[Beehive] %s: \"%s\", %d track(s)%s, %s\n", path,
                    g_hive.title[0] ? g_hive.title : "untitled", g_hive.track_count,
-                   g_hive.has_data ? " and a data file" : "");
+                   g_hive.has_data ? " and a data file" : "",
+                   g_hive.map.base ? "read in place (memory-mapped)" : "read through buffers");
             if (unsupported)
                 log_cb(RETRO_LOG_WARN, "[Beehive] %d track(s) can't be played (damaged, or a codec this build lacks); the game will report them missing\n",
                        unsupported);
