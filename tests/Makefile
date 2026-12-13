@@ -21,6 +21,8 @@ TESTS := overclock_test$(EXE) beehive_test$(EXE)
 
 all: $(TESTS)
 
+beehive_test$(EXE): bh_vorbis_fixture.h
+
 %$(EXE): %.c
 	$(CC) $(CFLAGS) -o $@ $< $(LIBS)
 

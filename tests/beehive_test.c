@@ -22,6 +22,11 @@
  * shows whether loops land where they should; the same track as PCM and as
  * FLAC must give identical output, including across a save state reload.
  *
+ * Vorbis can't be written without an encoder, so the split track as Vorbis
+ * comes from a fixture made by the packager (bh_vorbis_fixture.h). Lossy, it
+ * can't match the PCM bit for bit, but its loop and save-state behaviour is
+ * checked the same way.
+ *
  * The data file is stored raw in one hive and in zstd's seekable format in
  * another. The zstd frames are written with raw blocks, uncompressed blocks
  * of the zstd format, so the test needs no compressor yet still exercises
@@ -40,6 +45,7 @@
 #endif
 
 #include "libretro.h"
+#include "bh_vorbis_fixture.h"
 
 #define ROM_SIZE      0x40000
 #define DATA_SIZE     (0x20000 + 1000)  /* last zstd frame is a short one */
@@ -63,6 +69,7 @@ enum { SHAPE_DC, SHAPE_SPLIT };
 #define BADZSTD_PATH  "./bh_badzstd.hive"
 #define SPLIT_PCM     "./bh_split_pcm.hive"
 #define SPLIT_FLAC    "./bh_split_flac.hive"
+#define SPLIT_VORBIS  "./bh_split_vorbis.hive"
 
 enum { DATA_RAW, DATA_ZSTD, DATA_ZSTD_BAD_TABLE };
 
@@ -602,6 +609,12 @@ static void hive_write(const char *path, int version, const char *track_codec,
    samples = track_samples(shape, TRACK_L, TRACK_R);
    if (!strcmp(track_codec, "flac"))
       pcm = flac_from(samples, &pcm_len);
+   else if (!strcmp(track_codec, "vorbis") && shape == SHAPE_SPLIT)
+   {
+      pcm_len = sizeof(bh_vorbis_fixture);
+      pcm     = (unsigned char*)malloc(pcm_len);
+      memcpy(pcm, bh_vorbis_fixture, pcm_len);
+   }
    else
       pcm = pcm_from(samples, loop, &pcm_len);
    free(samples);
@@ -800,6 +813,7 @@ int main(int argc, char **argv)
    hive_write(BADZSTD_PATH, 1, "pcm", DATA_ZSTD_BAD_TABLE, SHAPE_DC);
    hive_write(SPLIT_PCM, 1, "pcm", DATA_RAW, SHAPE_SPLIT);
    hive_write(SPLIT_FLAC, 1, "flac", DATA_ZSTD, SHAPE_SPLIT);
+   hive_write(SPLIT_VORBIS, 1, "vorbis", DATA_ZSTD, SHAPE_SPLIT);
    remove(LOOSE_PATH);
 
    core_open(argv[1]);
@@ -847,6 +861,12 @@ int main(int argc, char **argv)
       core.unload_game();
 
       check(pcm_hash == flac_hash, "FLAC track output is identical to PCM");
+
+      last_message[0] = '\0';
+      check(load(SPLIT_VORBIS, NULL, 0), "split-track Vorbis hive loads");
+      check(last_message[0] == '\0', "no warning on screen for a Vorbis hive");
+      split_session("Vorbis");
+      core.unload_game();
    }
 
    /* A damaged seek table is refused at load rather than feeding the game
@@ -868,9 +888,9 @@ int main(int argc, char **argv)
    core.unload_game();
    remove(LOOSE_PATH);
 
-   /* A track in a codec this build can't decode: the game sees it missing
-      (and typically falls back to its own music), and the player is told
-      on screen why. */
+   /* A track that can't be decoded (here, PCM bytes labelled Vorbis): the
+      game sees it missing and typically falls back to its own music, the
+      rest of the pack still plays, and the player is told on screen. */
    last_message[0] = '\0';
    check(load(FUTURE_PATH, NULL, 0), "hive with an undecodable track still loads");
    run_frames(2);
@@ -902,6 +922,7 @@ int main(int argc, char **argv)
    remove(BADZSTD_PATH);
    remove(SPLIT_PCM);
    remove(SPLIT_FLAC);
+   remove(SPLIT_VORBIS);
 
    if (failures)
    {

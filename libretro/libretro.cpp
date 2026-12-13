@@ -1555,7 +1555,7 @@ static int load_hive(const char *path)
                    g_hive.title[0] ? g_hive.title : "untitled", g_hive.track_count,
                    g_hive.has_data ? " and a data file" : "");
             if (unsupported)
-                log_cb(RETRO_LOG_WARN, "[Beehive] %d track(s) use a codec this build can't play yet; the game will report them missing\n",
+                log_cb(RETRO_LOG_WARN, "[Beehive] %d track(s) can't be played (damaged, or a codec this build lacks); the game will report them missing\n",
                        unsupported);
             if (data_bad)
                 log_cb(RETRO_LOG_WARN, "[Beehive] the data file uses a codec this build can't read yet\n");
@@ -1571,7 +1571,7 @@ static int load_hive(const char *path)
 
             if (unsupported)
                 snprintf(text, sizeof(text),
-                         "Beehive: %d of %d MSU-1 tracks use a codec this core can't play yet",
+                         "Beehive: %d of %d MSU-1 tracks can't be played (damaged or unsupported)",
                          unsupported, g_hive.track_count);
             else
                 snprintf(text, sizeof(text),

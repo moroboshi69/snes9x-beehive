@@ -43,6 +43,7 @@ struct beehive_track
 	uint32_t	samples;	/* sample frames at 44.1 kHz */
 	uint32_t	loop;		/* loop start, in sample frames */
 	int		entry;		/* zip entry index */
+	uint8_t		playable;	/* FALSE: damaged, or a codec not built in */
 };
 
 /* Readers for the MSU-1 data file and the playing track; private to
@@ -88,7 +89,8 @@ uint8_t *beehive_read_rom (struct beehive *hv, uint32_t *len);
 /* Track lookup; NULL if the manifest doesn't list that number. */
 const struct beehive_track *beehive_find_track (const struct beehive *hv, unsigned number);
 
-/* Number of tracks whose codec this build cannot decode yet. */
+/* Number of tracks the game will find missing: damaged, or in a codec this
+   build lacks. */
 int  beehive_unsupported_tracks (const struct beehive *hv);
 
 /* Whether the pack has a data file and its reader is open. */
@@ -100,7 +102,7 @@ int  beehive_data_supported (const struct beehive *hv);
    the hive is opened. */
 uint32_t beehive_data_read (struct beehive *hv, uint32_t offset, uint8_t *out, uint32_t len);
 
-/* Compressed tracks (FLAC) are presented to MSU-1 as the .pcm file they were
+/* Compressed tracks (FLAC, Vorbis) are presented to MSU-1 as the .pcm file they were
    made from: an 8-byte "MSU1" + loop header, then 4 bytes per stereo frame,
    so a track's size is 8 + samples * 4 and every offset means what it means
    in the original. One track is open at a time.

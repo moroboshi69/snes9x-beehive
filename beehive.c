@@ -12,6 +12,7 @@
 #define ZSTD_STATIC_LINKING_ONLY	/* ZSTD_initStaticDCtx, ZSTD_estimateDCtxSize */
 #include "deps/zstd/lib/zstd.h"
 #include "beehive_flac.h"
+#include "beehive_vorbis.h"
 
 #define MANIFEST_NAME		"manifest.json"
 #define MANIFEST_MAX		(4 * 1024 * 1024)
@@ -49,7 +50,7 @@ struct beehive_data
 	ZSTD_DCtx	*dctx;
 };
 
-/* Decoder for the playing compressed track.
+/* Decoder for the playing compressed track (FLAC or Vorbis).
 
    dr_flac allocates when a stream opens, and tracks open during play, so it
    gets a bump allocator over one block sized at hive open: every FLAC track
@@ -65,6 +66,8 @@ struct beehive_audio
 	uint32_t			 pos;		/* stream position for dr_flac */
 	uint32_t			 size;
 	drflac				*flac;
+	stb_vorbis			*vorb;
+	uint8_t				 codec;
 	const struct beehive_track	*track;
 	uint8_t				 open;
 
@@ -74,6 +77,14 @@ struct beehive_audio
 	size_t				 arena_used;
 	uint8_t				 measuring;	/* count, serve from malloc */
 	size_t				 arena_peak;
+
+	/* stb_vorbis decodes from memory: the whole compressed track is read
+	   into ogg when it opens, and decoded in varena. */
+	uint8_t				*ogg;
+	uint32_t			 ogg_size;
+	char				*varena;
+	stb_vorbis_alloc		 valloc;
+	size_t				 valloc_peak;
 
 	/* Decoded frames [cache_start, cache_start + cache_count). dec_pos is
 	   the decoder's next frame, so a sequential refill never seeks. */
@@ -571,6 +582,14 @@ uint32_t beehive_data_read (struct beehive *hv, uint32_t offset, uint8_t *out, u
 
 /* ---- compressed tracks ---------------------------------------------------- */
 
+static int codec_supported (int codec)
+{
+	return (codec == BEEHIVE_CODEC_PCM || codec == BEEHIVE_CODEC_FLAC ||
+	        codec == BEEHIVE_CODEC_VORBIS ||
+	        codec == BEEHIVE_CODEC_RAW || codec == BEEHIVE_CODEC_ZSTD);
+}
+
+
 static size_t arena_round (size_t sz)
 {
 	return ((sz + ARENA_ALIGN - 1) & ~(size_t) (ARENA_ALIGN - 1));
@@ -664,13 +683,33 @@ static drflac_bool32 flac_on_tell (void *ud, drflac_int64 *cursor)
 	return (DRFLAC_TRUE);
 }
 
-/* Opens the track's stream in the arena (or counting, when measuring). */
+/* Opens the track's stream: FLAC in its arena (or counting, when measuring),
+   Vorbis from the track's bytes read into a.ogg, in its own arena (or with
+   malloc, when measuring). */
 static int audio_start (struct beehive *hv, struct beehive_audio *a, const struct beehive_track *t)
 {
 	if (!zip_file_open(&a->zf, &hv->ar, t->entry))
 		return (0);
-	a->pos        = 0;
-	a->size       = zip_file_size(&a->zf);
+	a->pos   = 0;
+	a->size  = zip_file_size(&a->zf);
+	a->codec = t->codec;
+
+	if (t->codec == BEEHIVE_CODEC_VORBIS)
+	{
+		int err;
+
+		if (a->size > a->ogg_size ||
+		    zip_file_read(&a->zf, 0, a->ogg, a->size) != a->size)
+		{
+			zip_file_close(&a->zf);
+			return (0);
+		}
+		zip_file_close(&a->zf);
+		a->vorb = stb_vorbis_open_memory(a->ogg, (int) a->size, &err,
+		                                 a->measuring ? NULL : &a->valloc);
+		return (a->vorb != NULL);
+	}
+
 	a->arena_used = 0;
 	a->flac       = drflac_open(flac_on_read, flac_on_seek, flac_on_tell, a, &a->alloc);
 	if (!a->flac)
@@ -684,58 +723,160 @@ static int audio_start (struct beehive *hv, struct beehive_audio *a, const struc
 static void audio_stop (struct beehive_audio *a)
 {
 	if (a->flac)
+	{
 		drflac_close(a->flac);
+		zip_file_close(&a->zf);
+	}
+	if (a->vorb)
+		stb_vorbis_close(a->vorb);
 	a->flac = NULL;
-	zip_file_close(&a->zf);
+	a->vorb = NULL;
 }
 
-/* Checks every FLAC track and sizes the decoder's memory. */
+static int audio_seek (struct beehive_audio *a, uint32_t frame)
+{
+	if (a->vorb)
+		return (stb_vorbis_seek(a->vorb, frame) != 0);
+	return (drflac_seek_to_pcm_frame(a->flac, frame) != 0);
+}
+
+static uint32_t audio_decode (struct beehive_audio *a, int16_t *out, uint32_t frames)
+{
+	if (a->vorb)
+	{
+		int got = stb_vorbis_get_samples_short_interleaved(a->vorb, 2, out, (int) frames * 2);
+		return (got > 0 ? (uint32_t) got : 0);
+	}
+	return ((uint32_t) drflac_read_pcm_frames_s16(a->flac, frames, out));
+}
+
+/* Opens the measuring pass's track and checks it is what MSU-1 plays:
+   44.1 kHz stereo 16-bit, seekable to its last frame. Seeking may allocate,
+   so it is part of the measurement. */
+static int audio_probe (struct beehive *hv, struct beehive_audio *a, const struct beehive_track *t)
+{
+	int ok;
+
+	if (!audio_start(hv, a, t))
+		return (0);
+	if (a->vorb)
+	{
+		stb_vorbis_info vi = stb_vorbis_get_info(a->vorb);
+		size_t          need;
+
+		ok   = vi.channels == 2 && vi.sample_rate == 44100;
+		need = (size_t) vi.setup_memory_required +
+		       (vi.temp_memory_required > vi.setup_temp_memory_required ?
+		        vi.temp_memory_required : vi.setup_temp_memory_required);
+		if (need > a->valloc_peak)
+			a->valloc_peak = need;
+	}
+	else
+		ok = a->flac->channels == 2 && a->flac->sampleRate == 44100 &&
+		     a->flac->bitsPerSample == 16;
+	if (ok && t->samples > 0)
+		ok = audio_seek(a, t->samples - 1) && audio_seek(a, 0);
+	audio_stop(a);
+	return (ok);
+}
+
+static int is_compressed (const struct beehive_track *t)
+{
+	return (t->codec == BEEHIVE_CODEC_FLAC || t->codec == BEEHIVE_CODEC_VORBIS);
+}
+
+/* Checks every compressed track and sizes the decoders' memory: one arena
+   for dr_flac, one buffer for the largest Vorbis track's bytes, one arena
+   for stb_vorbis. A track that fails is marked unplayable, so the game sees
+   it as missing; only running out of memory fails the hive. */
 static int audio_setup (struct beehive *hv, char *err, size_t err_size)
 {
 	struct beehive_audio	*a;
-	int			 i, any = 0;
+	int			 i, any = 0, tries;
+	uint32_t		 ogg_max = 0;
 
 	for (i = 0; i < hv->track_count; i++)
-		if (hv->tracks[i].codec == BEEHIVE_CODEC_FLAC)
-			any = 1;
+	{
+		struct beehive_track	*t = &hv->tracks[i];
+		struct zip_file		 zf;
+
+		t->playable = codec_supported(t->codec);
+		if (!is_compressed(t))
+			continue;
+		any = 1;
+		if (t->codec == BEEHIVE_CODEC_VORBIS && zip_file_open(&zf, &hv->ar, t->entry))
+		{
+			if (zip_file_size(&zf) > ogg_max)
+				ogg_max = zip_file_size(&zf);
+			zip_file_close(&zf);
+		}
+	}
 	if (!any)
 		return (1);
 
 	a = (struct beehive_audio *) calloc(1, sizeof(*a));
 	if (!a)
 		return (set_err(err, err_size, "out of memory"), 0);
+	hv->audio          = a;
 	a->alloc.pUserData = a;
 	a->alloc.onMalloc  = arena_malloc;
 	a->alloc.onRealloc = arena_realloc;
 	a->alloc.onFree    = arena_free;
 	a->measuring       = 1;
-	hv->audio          = a;
-
-	for (i = 0; i < hv->track_count; i++)
+	if (ogg_max)
 	{
-		const struct beehive_track	*t = &hv->tracks[i];
-		int				 ok;
-
-		if (t->codec != BEEHIVE_CODEC_FLAC)
-			continue;
-		if (!audio_start(hv, a, t))
-			return (set_err(err, err_size, "a FLAC track can't be decoded"), 0);
-		ok = a->flac->channels == 2 && a->flac->sampleRate == 44100 &&
-		     a->flac->bitsPerSample == 16;
-		/* Seeking may allocate too; include it in the measurement. */
-		if (ok && t->samples > 0)
-			ok = drflac_seek_to_pcm_frame(a->flac, t->samples - 1) &&
-			     drflac_seek_to_pcm_frame(a->flac, 0);
-		audio_stop(a);
-		if (!ok)
-			return (set_err(err, err_size, "FLAC tracks must be 44.1 kHz stereo 16-bit"), 0);
+		a->ogg      = (uint8_t *) malloc(ogg_max);
+		a->ogg_size = ogg_max;
+		if (!a->ogg)
+			return (set_err(err, err_size, "out of memory"), 0);
 	}
 
-	a->arena_size = a->arena_peak + 4 * ARENA_ALIGN;
-	a->arena      = (uint8_t *) malloc(a->arena_size);
-	a->measuring  = 0;
-	if (!a->arena)
-		return (set_err(err, err_size, "out of memory"), 0);
+	for (i = 0; i < hv->track_count; i++)
+		if (is_compressed(&hv->tracks[i]) && !audio_probe(hv, a, &hv->tracks[i]))
+			hv->tracks[i].playable = 0;
+	a->measuring = 0;
+
+	if (a->arena_peak)
+	{
+		a->arena_size = a->arena_peak + 4 * ARENA_ALIGN;
+		a->arena      = (uint8_t *) malloc(a->arena_size);
+		if (!a->arena)
+			return (set_err(err, err_size, "out of memory"), 0);
+	}
+
+	/* stb_vorbis can only say what it needed after succeeding, so open
+	   every Vorbis track in its arena now, growing it if one doesn't fit:
+	   during play it must. */
+	if (a->valloc_peak)
+	{
+		size_t size = a->valloc_peak + 1024;
+
+		for (tries = 0; tries < 8; tries++)
+		{
+			int fits = 1;
+
+			free(a->varena);
+			a->varena = (char *) malloc(size);
+			if (!a->varena)
+				return (set_err(err, err_size, "out of memory"), 0);
+			a->valloc.alloc_buffer                 = a->varena;
+			a->valloc.alloc_buffer_length_in_bytes = (int) size;
+			for (i = 0; i < hv->track_count && fits; i++)
+			{
+				const struct beehive_track *t = &hv->tracks[i];
+
+				if (t->codec != BEEHIVE_CODEC_VORBIS || !t->playable)
+					continue;
+				fits = audio_start(hv, a, t) && audio_seek(a, t->samples ? t->samples - 1 : 0);
+				audio_stop(a);
+			}
+			if (fits)
+				break;
+			size += size / 2;
+		}
+		if (tries == 8)
+			return (set_err(err, err_size, "Vorbis tracks need too much memory"), 0);
+	}
 	return (1);
 }
 
@@ -746,6 +887,8 @@ static void audio_free (struct beehive_audio *a)
 	if (a->open)
 		audio_stop(a);
 	free(a->arena);
+	free(a->varena);
+	free(a->ogg);
 	free(a);
 }
 
@@ -753,7 +896,7 @@ int beehive_track_open (struct beehive *hv, const struct beehive_track *t)
 {
 	struct beehive_audio	*a = hv ? hv->audio : NULL;
 
-	if (!a || !t || t->codec != BEEHIVE_CODEC_FLAC)
+	if (!a || !t || !is_compressed(t) || !t->playable)
 		return (0);
 	beehive_track_close(hv);
 	if (!audio_start(hv, a, t))
@@ -782,13 +925,13 @@ void beehive_track_close (struct beehive *hv)
    length the manifest gives it. */
 static void audio_fill (struct beehive_audio *a, uint32_t frame)
 {
-	uint32_t		want = a->track->samples - frame;
-	drflac_uint64		got  = 0;
+	uint32_t	want = a->track->samples - frame;
+	uint32_t	got  = 0;
 
 	if (want > AUDIO_BLOCK)
 		want = AUDIO_BLOCK;
-	if (frame == a->dec_pos || drflac_seek_to_pcm_frame(a->flac, frame))
-		got = drflac_read_pcm_frames_s16(a->flac, want, a->cache);
+	if (frame == a->dec_pos || audio_seek(a, frame))
+		got = audio_decode(a, a->cache, want);
 	if (got < want)
 		memset(a->cache + got * 2, 0, (size_t) (want - got) * 4);
 	a->cache_start = frame;
@@ -884,7 +1027,8 @@ int beehive_open (struct beehive *hv, const char *path, char *err, size_t err_si
 	   so reading it during play never allocates. */
 	if (result == BEEHIVE_OK && hv->has_data && !data_open(hv, err, err_size))
 		result = BEEHIVE_BROKEN;
-	/* Likewise the track decoder, after every FLAC track has been checked. */
+	/* Likewise the track decoders, after every compressed track has been
+	   checked. */
 	if (result == BEEHIVE_OK && !audio_setup(hv, err, err_size))
 		result = BEEHIVE_BROKEN;
 
@@ -932,19 +1076,12 @@ const struct beehive_track *beehive_find_track (const struct beehive *hv, unsign
 	return (NULL);
 }
 
-static int codec_supported (int codec)
-{
-	/* Vorbis comes next. */
-	return (codec == BEEHIVE_CODEC_PCM || codec == BEEHIVE_CODEC_FLAC ||
-	        codec == BEEHIVE_CODEC_RAW || codec == BEEHIVE_CODEC_ZSTD);
-}
-
 int beehive_unsupported_tracks (const struct beehive *hv)
 {
 	int	i, n = 0;
 
 	for (i = 0; i < hv->track_count; i++)
-		if (!codec_supported(hv->tracks[i].codec))
+		if (!hv->tracks[i].playable)
 			n++;
 	return (n);
 }
