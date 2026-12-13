@@ -45,6 +45,9 @@ struct beehive_track
 	int		entry;		/* zip entry index */
 };
 
+/* Reader for the MSU-1 data file; private to beehive.c. */
+struct beehive_data;
+
 struct beehive
 {
 	char			 path[4096];
@@ -57,6 +60,7 @@ struct beehive
 	uint8_t			 data_codec;
 	uint32_t		 data_size;
 	int			 data_entry;
+	struct beehive_data	*data;		/* open reader, or NULL */
 
 	struct beehive_track	*tracks;	/* sorted by number */
 	int			 track_count;
@@ -84,8 +88,14 @@ const struct beehive_track *beehive_find_track (const struct beehive *hv, unsign
 /* Number of tracks whose codec this build cannot decode yet. */
 int  beehive_unsupported_tracks (const struct beehive *hv);
 
-/* Whether this build can read the data file's codec. */
+/* Whether the pack has a data file and its reader is open. */
 int  beehive_data_supported (const struct beehive *hv);
+
+/* Reads len bytes of the (uncompressed) MSU-1 data file at offset, from
+   either codec. Returns the bytes read: fewer only at the end of the file or
+   if the pack is damaged there. Allocates nothing: every buffer is sized when
+   the hive is opened. */
+uint32_t beehive_data_read (struct beehive *hv, uint32_t offset, uint8_t *out, uint32_t len);
 
 /* The hive MSU-1 reads companion files from, or NULL. Set by the libretro
    layer around content load/unload. */

@@ -33,6 +33,7 @@ struct msu1_src
 	struct zip_archive	 pack_ar;
 	struct zip_file		 pack;
 	uint8_t			 packed;
+	uint8_t			 hive_data;	/* the active .hive's data file */
 	uint32_t		 size;
 };
 
@@ -46,7 +47,7 @@ static void    msu1_src_close (struct msu1_src *src);
 static uint32_t msu1_src_read (struct msu1_src *src, uint32_t offset, uint8_t *out, uint32_t len);
 
 /* Kept as the "is it mounted" predicate the rest of the file already reads. */
-#define dataFile   (dataSrc.loose  || dataSrc.packed)
+#define dataFile   (dataSrc.loose  || dataSrc.packed || dataSrc.hive_data)
 #define audioFile  (audioSrc.loose || audioSrc.packed)
 static char		 msu1_rom_path[PATH_MAX + 1] = { 0 };
 static uint8_t		 msu1_have_path = FALSE;
@@ -176,6 +177,7 @@ static void msu1_src_close (struct msu1_src *src)
 		zip_archive_close(&src->pack_ar);
 		src->packed = FALSE;
 	}
+	src->hive_data = FALSE;
 	src->size = 0;
 }
 
@@ -188,6 +190,8 @@ static uint32_t msu1_src_read (struct msu1_src *src, uint32_t offset, uint8_t *o
 	}
 	if (src->packed)
 		return (zip_file_read(&src->pack, offset, out, len));
+	if (src->hive_data)
+		return (beehive_data_read(beehive_active(), offset, out, len));
 	return (0);
 }
 
@@ -233,12 +237,19 @@ static uint8_t msu1_open_data (void)
 			return (TRUE);
 	}
 
-	/* Last: the data file inside the loaded .hive. */
+	/* Last: the data file inside the loaded .hive, raw or zstd. Its
+	   reader belongs to the hive and was set up at load, so mounting it
+	   here opens and allocates nothing. */
 	{
 		struct beehive	*hv = beehive_active();
 
 		if (hv && beehive_data_supported(hv))
-			return (msu1_src_open_hive(&dataSrc, hv->data_entry));
+		{
+			msu1_src_close(&dataSrc);
+			dataSrc.hive_data = TRUE;
+			dataSrc.size      = hv->data_size;
+			return (TRUE);
+		}
 	}
 
 	return (FALSE);

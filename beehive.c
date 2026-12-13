@@ -9,9 +9,44 @@
 #include "beehive.h"
 #include "json_min.h"
 
+#define ZSTD_STATIC_LINKING_ONLY	/* ZSTD_initStaticDCtx, ZSTD_estimateDCtxSize */
+#include "deps/zstd/lib/zstd.h"
+
 #define MANIFEST_NAME		"manifest.json"
 #define MANIFEST_MAX		(4 * 1024 * 1024)
 #define BEEHIVE_PATH_MAX	1024
+
+/* zstd seekable format (SPEC.md section 5): independent zstd frames, then a
+   skippable frame holding the seek table:
+
+     [frame 0]...[frame N-1]
+     [0x184D2A5E u32][table size u32]
+         N x [compressed size u32][decompressed size u32]([checksum u32])
+         [N u32][descriptor u8][0x8F92EAB1 u32]
+
+   All little-endian. Descriptor bit 7 = entries carry a checksum. */
+#define SEEKABLE_MAGIC		0x8F92EAB1UL
+#define SKIPPABLE_MAGIC		0x184D2A5EUL
+#define SEEKABLE_FOOTER		9
+#define SEEKABLE_MAX_FRAMES	(1UL << 22)
+#define SEEKABLE_MAX_FRAME	(16UL * 1024 * 1024)
+
+struct beehive_data
+{
+	struct zip_file	 zf;		/* the data entry, on the hive's archive */
+	uint8_t		 codec;
+
+	/* zstd only. Frame i holds bytes [d_off[i], d_off[i + 1]) of the data
+	   file and is stored at [c_off[i], c_off[i + 1]) of the entry. */
+	uint32_t	 frames;
+	uint32_t	*d_off;
+	uint32_t	*c_off;
+	uint8_t		*cbuf;		/* one compressed frame */
+	uint8_t		*frame;		/* the decoded frame */
+	long		 cached;	/* frame index held in `frame`, or -1 */
+	void		*dctx_mem;
+	ZSTD_DCtx	*dctx;
+};
 
 static struct beehive	*active_hive = NULL;
 
@@ -289,6 +324,216 @@ static int parse_manifest (struct beehive *hv, const char *text, size_t len,
 	return (BEEHIVE_OK);
 }
 
+static uint32_t rd_le32 (const uint8_t *p)
+{
+	return ((uint32_t) p[0] | ((uint32_t) p[1] << 8) |
+	        ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
+}
+
+static void data_free (struct beehive_data *d)
+{
+	if (!d)
+		return;
+	zip_file_close(&d->zf);
+	free(d->d_off);
+	free(d->c_off);
+	free(d->cbuf);
+	free(d->frame);
+	free(d->dctx_mem);
+	free(d);
+}
+
+/* Reads and checks the seek table, then sizes every buffer a read can need. */
+static int data_open_zstd (struct beehive *hv, struct beehive_data *d,
+                           char *err, size_t err_size)
+{
+	uint32_t	entry_size = zip_file_size(&d->zf);
+	uint8_t		foot[SEEKABLE_FOOTER];
+	uint8_t		head[8];
+	uint8_t		*table;
+	uint32_t	n, entry_len, table_len, table_start, i;
+	uint32_t	max_c = 0, max_d = 0;
+	uint64_t	c_sum = 0, d_sum = 0;
+	size_t		ws;
+
+	if (d->zf.entry.method != ZIP_METHOD_STORE)
+		return (set_err(err, err_size, "the data file must be stored, not zip-compressed"), 0);
+	if (entry_size < SEEKABLE_FOOTER + 8 ||
+	    zip_file_read(&d->zf, entry_size - SEEKABLE_FOOTER, foot, SEEKABLE_FOOTER) != SEEKABLE_FOOTER ||
+	    rd_le32(foot + 5) != SEEKABLE_MAGIC)
+		return (set_err(err, err_size, "the data file has no zstd seek table"), 0);
+	if (foot[4] & 0x7C)	/* reserved descriptor bits */
+		return (set_err(err, err_size, "the data file's seek table is corrupt"), 0);
+
+	n         = rd_le32(foot);
+	entry_len = (foot[4] & 0x80) ? 12 : 8;
+	if (n > SEEKABLE_MAX_FRAMES)
+		return (set_err(err, err_size, "the data file's seek table is corrupt"), 0);
+	table_len = n * entry_len + SEEKABLE_FOOTER;
+	if ((uint64_t) table_len + 8 > entry_size)
+		return (set_err(err, err_size, "the data file's seek table is corrupt"), 0);
+	table_start = entry_size - table_len - 8;
+
+	if (zip_file_read(&d->zf, table_start, head, 8) != 8 ||
+	    rd_le32(head) != SKIPPABLE_MAGIC || rd_le32(head + 4) != table_len)
+		return (set_err(err, err_size, "the data file's seek table is corrupt"), 0);
+
+	table    = (uint8_t *) malloc(table_len);
+	d->d_off = (uint32_t *) malloc((n + 1) * sizeof(uint32_t));
+	d->c_off = (uint32_t *) malloc((n + 1) * sizeof(uint32_t));
+	if (!table || !d->d_off || !d->c_off)
+	{
+		free(table);
+		return (set_err(err, err_size, "out of memory"), 0);
+	}
+	if (zip_file_read(&d->zf, table_start + 8, table, table_len) != table_len)
+	{
+		free(table);
+		return (set_err(err, err_size, "can't read the data file's seek table"), 0);
+	}
+
+	for (i = 0; i < n; i++)
+	{
+		uint32_t c = rd_le32(table + i * entry_len);
+		uint32_t u = rd_le32(table + i * entry_len + 4);
+
+		d->c_off[i] = (uint32_t) c_sum;
+		d->d_off[i] = (uint32_t) d_sum;
+		c_sum += c;
+		d_sum += u;
+		if (c == 0 || u == 0 || u > SEEKABLE_MAX_FRAME ||
+		    (size_t) c > ZSTD_COMPRESSBOUND((size_t) u) || c_sum > table_start || d_sum > 0xFFFFFFFFUL)
+		{
+			free(table);
+			return (set_err(err, err_size, "the data file's seek table is corrupt"), 0);
+		}
+		if (c > max_c) max_c = c;
+		if (u > max_d) max_d = u;
+	}
+	free(table);
+	d->c_off[n] = (uint32_t) c_sum;
+	d->d_off[n] = (uint32_t) d_sum;
+	d->frames   = n;
+
+	if (c_sum != table_start)
+		return (set_err(err, err_size, "the data file's seek table doesn't match its frames"), 0);
+	if (d_sum != hv->data_size)
+		return (set_err(err, err_size, "the data file's size doesn't match the manifest"), 0);
+
+	ws          = ZSTD_estimateDCtxSize();
+	d->dctx_mem = malloc(ws);
+	d->cbuf     = (uint8_t *) malloc(max_c ? max_c : 1);
+	d->frame    = (uint8_t *) malloc(max_d ? max_d : 1);
+	if (!d->dctx_mem || !d->cbuf || !d->frame)
+		return (set_err(err, err_size, "out of memory"), 0);
+	/* A static context lives in the workspace given here and never
+	   allocates afterwards. */
+	d->dctx = ZSTD_initStaticDCtx(d->dctx_mem, ws);
+	if (!d->dctx)
+		return (set_err(err, err_size, "can't set up the zstd decoder"), 0);
+	d->cached = -1;
+	return (1);
+}
+
+static int data_open (struct beehive *hv, char *err, size_t err_size)
+{
+	struct beehive_data	*d = (struct beehive_data *) calloc(1, sizeof(*d));
+
+	if (!d)
+		return (set_err(err, err_size, "out of memory"), 0);
+	d->cached = -1;
+	d->codec  = hv->data_codec;
+	if (!zip_file_open(&d->zf, &hv->ar, hv->data_entry))
+	{
+		free(d);
+		return (set_err(err, err_size, "can't open the data file"), 0);
+	}
+
+	if (d->codec == BEEHIVE_CODEC_RAW)
+	{
+		if (zip_file_size(&d->zf) != hv->data_size)
+		{
+			data_free(d);
+			return (set_err(err, err_size, "the data file's size doesn't match the manifest"), 0);
+		}
+	}
+	else if (!data_open_zstd(hv, d, err, err_size))
+	{
+		data_free(d);
+		return (0);
+	}
+
+	hv->data = d;
+	return (1);
+}
+
+/* Decodes frame i into d->frame unless it is already there. */
+static int data_load_frame (struct beehive_data *d, uint32_t i)
+{
+	uint32_t	c_len = d->c_off[i + 1] - d->c_off[i];
+	uint32_t	d_len = d->d_off[i + 1] - d->d_off[i];
+	size_t		got;
+
+	if (d->cached == (long) i)
+		return (1);
+	d->cached = -1;
+	if (zip_file_read(&d->zf, d->c_off[i], d->cbuf, c_len) != c_len)
+		return (0);
+	got = ZSTD_decompressDCtx(d->dctx, d->frame, d_len, d->cbuf, c_len);
+	if (ZSTD_isError(got) || got != d_len)
+		return (0);
+	d->cached = (long) i;
+	return (1);
+}
+
+uint32_t beehive_data_read (struct beehive *hv, uint32_t offset, uint8_t *out, uint32_t len)
+{
+	struct beehive_data	*d = hv ? hv->data : NULL;
+	uint32_t		 done = 0;
+
+	if (!d)
+		return (0);
+	if (d->codec == BEEHIVE_CODEC_RAW)
+		return (zip_file_read(&d->zf, offset, out, len));
+
+	while (done < len)
+	{
+		uint32_t	pos = offset + done;
+		uint32_t	i, n;
+
+		if (pos < offset || pos >= d->d_off[d->frames])	/* wrapped, or past the end */
+			break;
+
+		/* MSU-1 reads the data port a byte at a time and mostly
+		   sequentially, so the cached frame nearly always holds pos. */
+		if (d->cached >= 0 && pos >= d->d_off[d->cached] && pos < d->d_off[d->cached + 1])
+			i = (uint32_t) d->cached;
+		else
+		{
+			uint32_t lo = 0, hi = d->frames;	/* d_off[lo] <= pos < d_off[hi] */
+
+			while (hi - lo > 1)
+			{
+				uint32_t mid = lo + (hi - lo) / 2;
+				if (d->d_off[mid] <= pos)
+					lo = mid;
+				else
+					hi = mid;
+			}
+			i = lo;
+		}
+
+		if (!data_load_frame(d, i))
+			break;
+		n = d->d_off[i + 1] - pos;
+		if (n > len - done)
+			n = len - done;
+		memcpy(out + done, d->frame + (pos - d->d_off[i]), n);
+		done += n;
+	}
+	return (done);
+}
+
 int beehive_open (struct beehive *hv, const char *path, char *err, size_t err_size)
 {
 	uint8_t		*manifest;
@@ -326,6 +571,11 @@ int beehive_open (struct beehive *hv, const char *path, char *err, size_t err_si
 	result = parse_manifest(hv, (const char *) manifest, len, err, err_size);
 	free(manifest);
 
+	/* The data file's reader and all its buffers are set up now, at load,
+	   so reading it during play never allocates. */
+	if (result == BEEHIVE_OK && hv->has_data && !data_open(hv, err, err_size))
+		result = BEEHIVE_BROKEN;
+
 	if (result != BEEHIVE_OK)
 		beehive_close(hv);
 	return (result);
@@ -335,6 +585,7 @@ void beehive_close (struct beehive *hv)
 {
 	if (active_hive == hv)
 		active_hive = NULL;
+	data_free(hv->data);
 	if (hv->is_open)
 		zip_archive_close(&hv->ar);
 	free(hv->tracks);
@@ -370,8 +621,9 @@ const struct beehive_track *beehive_find_track (const struct beehive *hv, unsign
 
 static int codec_supported (int codec)
 {
-	/* Milestone 1: uncompressed entries only. */
-	return (codec == BEEHIVE_CODEC_PCM || codec == BEEHIVE_CODEC_RAW);
+	/* Tracks: uncompressed only so far; FLAC and Vorbis come next. */
+	return (codec == BEEHIVE_CODEC_PCM || codec == BEEHIVE_CODEC_RAW ||
+	        codec == BEEHIVE_CODEC_ZSTD);
 }
 
 int beehive_unsupported_tracks (const struct beehive *hv)
@@ -386,5 +638,5 @@ int beehive_unsupported_tracks (const struct beehive *hv)
 
 int beehive_data_supported (const struct beehive *hv)
 {
-	return (hv->has_data && codec_supported(hv->data_codec));
+	return (hv->has_data && hv->data != NULL);
 }

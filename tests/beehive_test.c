@@ -10,9 +10,16 @@
  *   $0009        status after playing track 1
  *   $000A        $42 once the program has finished
  *   $0010-$001F  16 data bytes read from offset DATA_SEEK
+ *   $0020-$002F  16 data bytes read from DATA_SEEK2, which straddles a
+ *                boundary between two zstd frames
  *
  * Track 1 is constant DC (left TRACK_L, right TRACK_R), so the audio output
  * shows directly whether it plays and which copy of it was used.
+ *
+ * The data file is stored raw in one hive and in zstd's seekable format in
+ * another. The zstd frames are written with raw blocks, uncompressed blocks
+ * of the zstd format, so the test needs no compressor yet still exercises
+ * the seek table, frame lookup and frame decoding.
  *
  * usage: beehive_test <core library> */
 
@@ -29,8 +36,10 @@
 #include "libretro.h"
 
 #define ROM_SIZE      0x40000
-#define DATA_SIZE     0x20000
+#define DATA_SIZE     (0x20000 + 1000)  /* last zstd frame is a short one */
 #define DATA_SEEK     0x00012345UL
+#define DATA_SEEK2    0x00013FF8UL      /* frame boundary at 0x14000 */
+#define ZSTD_FRAME    0x4000
 #define TRACK_FRAMES  44100
 #define TRACK_L       8000
 #define TRACK_R       (-4000)
@@ -40,6 +49,10 @@
 #define LOOSE_PATH    "./bh_test-1.pcm"
 #define PLAIN_PATH    "./bh_plain.sfc"
 #define FUTURE_PATH   "./bh_future.hive"
+#define ZSTD_PATH     "./bh_zstd.hive"
+#define BADZSTD_PATH  "./bh_badzstd.hive"
+
+enum { DATA_RAW, DATA_ZSTD, DATA_ZSTD_BAD_TABLE };
 
 static int failures = 0;
 
@@ -212,6 +225,16 @@ static void rom_build(unsigned char *rom)
       0xE8,                         /*    INX                     */
       0xE0, 0x10,                   /*    CPX #16                 */
       0xD0, 0xF5,                   /*    BNE -                   */
+      0xA9, 0xF8, 0x8D, 0x00, 0x20, /* seek data to $00013FF8     */
+      0xA9, 0x3F, 0x8D, 0x01, 0x20,
+      0xA9, 0x01, 0x8D, 0x02, 0x20,
+      0xA9, 0x00, 0x8D, 0x03, 0x20,
+      0xA2, 0x00,                   /* LDX #0                     */
+      0xAD, 0x01, 0x20,             /* -: LDA $2001               */
+      0x9D, 0x20, 0x00,             /*    STA $0020,X             */
+      0xE8,                         /*    INX                     */
+      0xE0, 0x10,                   /*    CPX #16                 */
+      0xD0, 0xF5,                   /*    BNE -                   */
       0xA9, 0xFF, 0x8D, 0x06, 0x20, /* volume $FF                 */
       0xA9, 0x09, 0x8D, 0x04, 0x20, /* select missing track 9     */
       0xA9, 0x00, 0x8D, 0x05, 0x20,
@@ -370,21 +393,73 @@ static void zip_end(struct zip_out *z)
    fclose(z->f);
 }
 
+static void le32_put(unsigned char *p, unsigned long v)
+{
+   p[0] = (unsigned char)(v & 0xFF);
+   p[1] = (unsigned char)((v >> 8) & 0xFF);
+   p[2] = (unsigned char)((v >> 16) & 0xFF);
+   p[3] = (unsigned char)((v >> 24) & 0xFF);
+}
+
+/* The data file in zstd's seekable format: one zstd frame per ZSTD_FRAME
+   bytes, each a single raw block, then the seek table. Returns a malloc'd
+   buffer. bad_table writes a seek table whose sizes don't add up. */
+static unsigned char *zstd_seekable_build(const unsigned char *src,
+      unsigned long n, int bad_table, unsigned long *out_len)
+{
+   unsigned long  frames = (n + ZSTD_FRAME - 1) / ZSTD_FRAME;
+   unsigned long  cap    = n + frames * 12 + 8 + frames * 8 + 9;
+   unsigned char *out    = (unsigned char*)malloc(cap);
+   unsigned char *table  = (unsigned char*)malloc(frames * 8);
+   unsigned long  pos = 0, i;
+
+   for (i = 0; i < frames; i++)
+   {
+      unsigned long len = (n - i * ZSTD_FRAME < ZSTD_FRAME) ? n - i * ZSTD_FRAME : ZSTD_FRAME;
+      unsigned long blk = 1 | (len << 3);   /* last block, type raw, size */
+
+      le32_put(out + pos, 0xFD2FB528UL);    /* zstd frame magic */
+      out[pos + 4] = 0xA0;                  /* single segment, 4-byte content size */
+      le32_put(out + pos + 5, len);
+      out[pos + 9]  = (unsigned char)(blk & 0xFF);
+      out[pos + 10] = (unsigned char)((blk >> 8) & 0xFF);
+      out[pos + 11] = (unsigned char)((blk >> 16) & 0xFF);
+      memcpy(out + pos + 12, src + i * ZSTD_FRAME, len);
+      le32_put(table + i * 8, 12 + len + (bad_table && i == 0 ? 1 : 0));
+      le32_put(table + i * 8 + 4, len);
+      pos += 12 + len;
+   }
+   le32_put(out + pos, 0x184D2A5EUL);       /* skippable frame */
+   le32_put(out + pos + 4, frames * 8 + 9);
+   memcpy(out + pos + 8, table, frames * 8);
+   pos += 8 + frames * 8;
+   le32_put(out + pos, frames);
+   out[pos + 4] = 0;                        /* no checksums */
+   le32_put(out + pos + 5, 0x8F92EAB1UL);
+   pos += 9;
+   free(table);
+   *out_len = pos;
+   return out;
+}
+
 /* track_codec "pcm" stores a real track; anything else stores a stand-in
    entry under that codec name, for codecs this core can't decode. */
-static void hive_write(const char *path, int version, const char *track_codec)
+static void hive_write(const char *path, int version, const char *track_codec,
+      int data_mode)
 {
    static unsigned char rom[ROM_SIZE];
    static unsigned char data[DATA_SIZE];
    char                 manifest[1024];
-   unsigned char       *pcm;
-   unsigned long        pcm_len, i;
+   unsigned char       *pcm, *zst = NULL;
+   unsigned long        pcm_len, zst_len = 0, i;
    struct zip_out       z;
 
    rom_build(rom);
    for (i = 0; i < DATA_SIZE; i++)
       data[i] = data_byte(i);
    pcm = pcm_build(TRACK_L, TRACK_R, &pcm_len);
+   if (data_mode != DATA_RAW)
+      zst = zstd_seekable_build(data, DATA_SIZE, data_mode == DATA_ZSTD_BAD_TABLE, &zst_len);
 
    sprintf(manifest,
       "{\n"
@@ -392,20 +467,26 @@ static void hive_write(const char *path, int version, const char *track_codec)
       "  \"version\": %d,\n"
       "  \"title\": \"Beehive \\\"test\\\" \\u00e9\",\n"
       "  \"rom\": { \"path\": \"rom.sfc\", \"sha1\": \"unused\" },\n"
-      "  \"data\": { \"path\": \"data.msu\", \"codec\": \"raw\", \"size\": %d, \"sha1\": \"unused\" },\n"
+      "  \"data\": { \"path\": \"%s\", \"codec\": \"%s\", \"size\": %d, \"sha1\": \"unused\" },\n"
       "  \"future_field\": { \"nested\": [1, 2.5e3, true, null, \"x\"] },\n"
       "  \"tracks\": [\n"
       "    { \"number\": 1, \"path\": \"tracks/1.pcm\", \"codec\": \"%s\", \"samples\": %d, \"loop\": 0 }\n"
       "  ]\n"
-      "}\n", version, DATA_SIZE, track_codec, TRACK_FRAMES);
+      "}\n", version,
+      zst ? "data.msu.zst" : "data.msu", zst ? "zstd-seekable" : "raw", DATA_SIZE,
+      track_codec, TRACK_FRAMES);
 
    zip_begin(&z, path);
    zip_add(&z, "manifest.json", (const unsigned char*)manifest, (unsigned long)strlen(manifest));
    zip_add(&z, "rom.sfc", rom, ROM_SIZE);
-   zip_add(&z, "data.msu", data, DATA_SIZE);
+   if (zst)
+      zip_add(&z, "data.msu.zst", zst, zst_len);
+   else
+      zip_add(&z, "data.msu", data, DATA_SIZE);
    zip_add(&z, "tracks/1.pcm", pcm, pcm_len);
    zip_end(&z);
    free(pcm);
+   free(zst);
 }
 
 static unsigned char *file_read(const char *path, long *len)
@@ -466,11 +547,11 @@ static int msu1_mapped(void)
    return memcmp(wram, "S-MSU1", 6) == 0;
 }
 
-static int data_read_ok(void)
+static int data_read_ok(unsigned at, unsigned long seek)
 {
    int i;
    for (i = 0; i < 16; i++)
-      if (wram[0x10 + i] != data_byte(DATA_SEEK + (unsigned long)i))
+      if (wram[at + i] != data_byte(seek + (unsigned long)i))
          return 0;
    return 1;
 }
@@ -497,7 +578,9 @@ static void check_hive_session(const char *how)
    sprintf(what, "%s: MSU-1 detected (ID reads S-MSU1)", how);
    check(msu1_mapped(), what);
    sprintf(what, "%s: data port reads the data file", how);
-   check(data_read_ok(), what);
+   check(data_read_ok(0x10, DATA_SEEK), what);
+   sprintf(what, "%s: data read across a frame boundary", how);
+   check(data_read_ok(0x20, DATA_SEEK2), what);
    sprintf(what, "%s: missing track sets audio error", how);
    check((wram[0x08] & 0x08) != 0, what);
    sprintf(what, "%s: track 1 plays with no error", how);
@@ -517,9 +600,11 @@ int main(int argc, char **argv)
       return 1;
    }
 
-   hive_write(HIVE_PATH, 1, "pcm");
-   hive_write(BROKEN_PATH, 99, "pcm");
-   hive_write(FUTURE_PATH, 1, "vorbis");
+   hive_write(HIVE_PATH, 1, "pcm", DATA_RAW);
+   hive_write(BROKEN_PATH, 99, "pcm", DATA_RAW);
+   hive_write(FUTURE_PATH, 1, "vorbis", DATA_RAW);
+   hive_write(ZSTD_PATH, 1, "pcm", DATA_ZSTD);
+   hive_write(BADZSTD_PATH, 1, "pcm", DATA_ZSTD_BAD_TABLE);
    remove(LOOSE_PATH);
 
    core_open(argv[1]);
@@ -546,6 +631,15 @@ int main(int argc, char **argv)
    check_hive_session("path + data");
    core.unload_game();
    free(hive);
+
+   /* The data file in zstd's seekable format reads the same bytes. */
+   check(load(ZSTD_PATH, NULL, 0), "hive with a zstd data file loads");
+   check_hive_session("zstd data");
+   core.unload_game();
+
+   /* A damaged seek table is refused at load rather than feeding the game
+      wrong bytes later. */
+   check(!load(BADZSTD_PATH, NULL, 0), "corrupt zstd seek table is refused");
 
    /* A loose track next to the hive overrides the one inside it. */
    {
@@ -592,6 +686,8 @@ int main(int argc, char **argv)
    remove(HIVE_PATH);
    remove(BROKEN_PATH);
    remove(FUTURE_PATH);
+   remove(ZSTD_PATH);
+   remove(BADZSTD_PATH);
 
    if (failures)
    {
