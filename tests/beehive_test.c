@@ -16,6 +16,12 @@
  * Track 1 is constant DC (left TRACK_L, right TRACK_R), so the audio output
  * shows directly whether it plays and which copy of it was used.
  *
+ * FLAC tracks are written with verbatim subframes (uncompressed, part of the
+ * FLAC format) for the same reason. A second track shape, positive in its
+ * first half and negative in its second with the loop point between them,
+ * shows whether loops land where they should; the same track as PCM and as
+ * FLAC must give identical output, including across a save state reload.
+ *
  * The data file is stored raw in one hive and in zstd's seekable format in
  * another. The zstd frames are written with raw blocks, uncompressed blocks
  * of the zstd format, so the test needs no compressor yet still exercises
@@ -43,6 +49,10 @@
 #define TRACK_FRAMES  44100
 #define TRACK_L       8000
 #define TRACK_R       (-4000)
+#define TRACK_HALF    (TRACK_FRAMES / 2)   /* loop point of the split track */
+#define FLAC_BLOCK    4096
+
+enum { SHAPE_DC, SHAPE_SPLIT };
 
 #define HIVE_PATH     "./bh_test.hive"
 #define BROKEN_PATH   "./bh_broken.hive"
@@ -51,6 +61,8 @@
 #define FUTURE_PATH   "./bh_future.hive"
 #define ZSTD_PATH     "./bh_zstd.hive"
 #define BADZSTD_PATH  "./bh_badzstd.hive"
+#define SPLIT_PCM     "./bh_split_pcm.hive"
+#define SPLIT_FLAC    "./bh_split_flac.hive"
 
 enum { DATA_RAW, DATA_ZSTD, DATA_ZSTD_BAD_TABLE };
 
@@ -70,6 +82,9 @@ static struct
    void   (*unload_game)(void);
    void   (*run)(void);
    void  *(*get_memory_data)(unsigned);
+   size_t (*serialize_size)(void);
+   bool   (*serialize)(void*, size_t);
+   bool   (*unserialize)(const void*, size_t);
 } core;
 
 /* ---- frontend callbacks ------------------------------------------------ */
@@ -77,6 +92,7 @@ static struct
 static int     need_fullpath_hive = 0;
 static char    last_message[256];
 static long    audio_frames;
+static unsigned long audio_hash;
 static int     audio_min_l, audio_max_l, audio_min_r, audio_max_r;
 
 static bool env_cb(unsigned cmd, void *data)
@@ -123,6 +139,7 @@ static void audio_cb(int16_t left, int16_t right)
 static void audio_reset(void)
 {
    audio_frames = 0;
+   audio_hash   = 2166136261UL;
    audio_min_l  = audio_min_r =  40000;
    audio_max_l  = audio_max_r = -40000;
 }
@@ -137,6 +154,8 @@ static size_t audio_batch_cb(const int16_t *data, size_t frames)
       if (l > audio_max_l) audio_max_l = l;
       if (r < audio_min_r) audio_min_r = r;
       if (r > audio_max_r) audio_max_r = r;
+      audio_hash = ((audio_hash ^ (unsigned long)(l & 0xFFFF)) * 16777619UL) & 0xFFFFFFFFUL;
+      audio_hash = ((audio_hash ^ (unsigned long)(r & 0xFFFF)) * 16777619UL) & 0xFFFFFFFFUL;
    }
    audio_frames += (long)frames;
    return frames;
@@ -194,6 +213,9 @@ static void core_open(const char *path)
    CORE_SYM(unload_game,            "retro_unload_game")
    CORE_SYM(run,                    "retro_run")
    CORE_SYM(get_memory_data,        "retro_get_memory_data")
+   CORE_SYM(serialize_size,         "retro_serialize_size")
+   CORE_SYM(serialize,              "retro_serialize")
+   CORE_SYM(unserialize,            "retro_unserialize")
 }
 
 /* ---- content ----------------------------------------------------------- */
@@ -280,23 +302,141 @@ static void rom_build(unsigned char *rom)
    hdr[0x1D] = (unsigned char)((sum ^ 0xFFFF) >> 8);
 }
 
-/* An MSU-1 .pcm of constant DC. Returns a malloc'd buffer. */
-static unsigned char *pcm_build(int left, int right, unsigned long *len)
+/* Track samples, interleaved L/R. SHAPE_DC is constant (left, right);
+   SHAPE_SPLIT varies, positive before TRACK_HALF and negative from it on.
+   Returns a malloc'd buffer of TRACK_FRAMES frames. */
+static short *track_samples(int shape, int left, int right)
+{
+   short        *s = (short*)malloc((size_t)TRACK_FRAMES * 4);
+   unsigned long n;
+
+   for (n = 0; n < TRACK_FRAMES; n++)
+   {
+      int l = left, r = right;
+      if (shape == SHAPE_SPLIT)
+      {
+         l = (n < TRACK_HALF) ? 2000 + (int)((n * 7) % 4000) : -2000 - (int)((n * 13) % 4000);
+         r = -l / 2;
+      }
+      s[n * 2]     = (short)l;
+      s[n * 2 + 1] = (short)r;
+   }
+   return s;
+}
+
+/* An MSU-1 .pcm. Returns a malloc'd buffer. */
+static unsigned char *pcm_from(const short *s, unsigned long loop, unsigned long *len)
 {
    unsigned long  n = 8 + (unsigned long)TRACK_FRAMES * 4, i;
    unsigned char *p = (unsigned char*)malloc(n);
 
    memcpy(p, "MSU1", 4);
-   p[4] = p[5] = p[6] = p[7] = 0;   /* loop at frame 0 */
-   for (i = 8; i < n; i += 4)
+   p[4] = (unsigned char)(loop & 0xFF);
+   p[5] = (unsigned char)((loop >> 8) & 0xFF);
+   p[6] = (unsigned char)((loop >> 16) & 0xFF);
+   p[7] = (unsigned char)((loop >> 24) & 0xFF);
+   for (i = 0; i < (unsigned long)TRACK_FRAMES * 2; i++)
    {
-      p[i]     = (unsigned char)(left & 0xFF);
-      p[i + 1] = (unsigned char)((left >> 8) & 0xFF);
-      p[i + 2] = (unsigned char)(right & 0xFF);
-      p[i + 3] = (unsigned char)((right >> 8) & 0xFF);
+      unsigned v = (unsigned short)s[i];
+      p[8 + i * 2]     = (unsigned char)(v & 0xFF);
+      p[8 + i * 2 + 1] = (unsigned char)(v >> 8);
    }
    *len = n;
    return p;
+}
+
+static unsigned char *pcm_build(int left, int right, unsigned long *len)
+{
+   short         *s = track_samples(SHAPE_DC, left, right);
+   unsigned char *p = pcm_from(s, 0, len);
+   free(s);
+   return p;
+}
+
+static unsigned crc8_buf(const unsigned char *p, unsigned long n)
+{
+   unsigned c = 0, k;
+   unsigned long i;
+   for (i = 0; i < n; i++)
+   {
+      c ^= p[i];
+      for (k = 0; k < 8; k++)
+         c = (c & 0x80) ? ((c << 1) ^ 0x07) & 0xFF : (c << 1) & 0xFF;
+   }
+   return c;
+}
+
+static unsigned crc16_buf(const unsigned char *p, unsigned long n)
+{
+   unsigned c = 0, k;
+   unsigned long i;
+   for (i = 0; i < n; i++)
+   {
+      c ^= (unsigned)p[i] << 8;
+      for (k = 0; k < 8; k++)
+         c = (c & 0x8000) ? ((c << 1) ^ 0x8005) & 0xFFFF : (c << 1) & 0xFFFF;
+   }
+   return c;
+}
+
+/* A FLAC stream of TRACK_FRAMES frames: STREAMINFO, then fixed-size blocks
+   whose two channels are verbatim (uncompressed) subframes. Returns a
+   malloc'd buffer. */
+static unsigned char *flac_from(const short *s, unsigned long *len)
+{
+   unsigned long  frames = TRACK_FRAMES;
+   unsigned long  blocks = (frames + FLAC_BLOCK - 1) / FLAC_BLOCK;
+   unsigned char *o      = (unsigned char*)malloc(42 + blocks * (16 + FLAC_BLOCK * 4));
+   unsigned long  p, b, i;
+   int            ch;
+
+   memcpy(o, "fLaC", 4);
+   o[4] = 0x80;                        /* last metadata block, STREAMINFO */
+   o[5] = 0; o[6] = 0; o[7] = 34;
+   o[8]  = FLAC_BLOCK >> 8; o[9]  = FLAC_BLOCK & 0xFF;   /* min block size */
+   o[10] = FLAC_BLOCK >> 8; o[11] = FLAC_BLOCK & 0xFF;   /* max block size */
+   memset(o + 12, 0, 6);               /* frame sizes unknown */
+   o[18] = (44100 >> 12) & 0xFF;       /* 20-bit rate, 3-bit channels-1, */
+   o[19] = (44100 >> 4) & 0xFF;        /* 5-bit bits-1, 36-bit samples   */
+   o[20] = (unsigned char)(((44100 & 0xF) << 4) | (1 << 1) | (15 >> 4));
+   o[21] = (unsigned char)((15 & 0xF) << 4);
+   o[22] = (unsigned char)((frames >> 24) & 0xFF);
+   o[23] = (unsigned char)((frames >> 16) & 0xFF);
+   o[24] = (unsigned char)((frames >> 8) & 0xFF);
+   o[25] = (unsigned char)(frames & 0xFF);
+   memset(o + 26, 0, 16);              /* no MD5 */
+   p = 42;
+
+   for (b = 0; b < blocks; b++)
+   {
+      unsigned long n     = (frames - b * FLAC_BLOCK < FLAC_BLOCK) ? frames - b * FLAC_BLOCK : FLAC_BLOCK;
+      unsigned long start = p;
+      unsigned      c;
+
+      o[p++] = 0xFF; o[p++] = 0xF8;    /* sync, fixed block size */
+      o[p++] = 0x79;                   /* 16-bit block size follows; 44.1 kHz */
+      o[p++] = 0x18;                   /* 2 independent channels; 16-bit */
+      o[p++] = (unsigned char)b;       /* frame number (< 128: one byte) */
+      o[p++] = (unsigned char)((n - 1) >> 8);
+      o[p++] = (unsigned char)((n - 1) & 0xFF);
+      o[p]   = (unsigned char)crc8_buf(o + start, p - start);
+      p++;
+      for (ch = 0; ch < 2; ch++)
+      {
+         o[p++] = 0x02;                /* verbatim subframe */
+         for (i = 0; i < n; i++)
+         {
+            unsigned v = (unsigned short)s[(b * FLAC_BLOCK + i) * 2 + ch];
+            o[p++] = (unsigned char)(v >> 8);
+            o[p++] = (unsigned char)(v & 0xFF);
+         }
+      }
+      c = crc16_buf(o + start, p - start);
+      o[p++] = (unsigned char)(c >> 8);
+      o[p++] = (unsigned char)(c & 0xFF);
+   }
+   *len = p;
+   return o;
 }
 
 /* ---- a stored-only zip writer ------------------------------------------ */
@@ -445,19 +585,26 @@ static unsigned char *zstd_seekable_build(const unsigned char *src,
 /* track_codec "pcm" stores a real track; anything else stores a stand-in
    entry under that codec name, for codecs this core can't decode. */
 static void hive_write(const char *path, int version, const char *track_codec,
-      int data_mode)
+      int data_mode, int shape)
 {
    static unsigned char rom[ROM_SIZE];
    static unsigned char data[DATA_SIZE];
    char                 manifest[1024];
    unsigned char       *pcm, *zst = NULL;
    unsigned long        pcm_len, zst_len = 0, i;
+   unsigned long        loop = (shape == SHAPE_SPLIT) ? TRACK_HALF : 0;
+   short               *samples;
    struct zip_out       z;
 
    rom_build(rom);
    for (i = 0; i < DATA_SIZE; i++)
       data[i] = data_byte(i);
-   pcm = pcm_build(TRACK_L, TRACK_R, &pcm_len);
+   samples = track_samples(shape, TRACK_L, TRACK_R);
+   if (!strcmp(track_codec, "flac"))
+      pcm = flac_from(samples, &pcm_len);
+   else
+      pcm = pcm_from(samples, loop, &pcm_len);
+   free(samples);
    if (data_mode != DATA_RAW)
       zst = zstd_seekable_build(data, DATA_SIZE, data_mode == DATA_ZSTD_BAD_TABLE, &zst_len);
 
@@ -470,11 +617,11 @@ static void hive_write(const char *path, int version, const char *track_codec,
       "  \"data\": { \"path\": \"%s\", \"codec\": \"%s\", \"size\": %d, \"sha1\": \"unused\" },\n"
       "  \"future_field\": { \"nested\": [1, 2.5e3, true, null, \"x\"] },\n"
       "  \"tracks\": [\n"
-      "    { \"number\": 1, \"path\": \"tracks/1.pcm\", \"codec\": \"%s\", \"samples\": %d, \"loop\": 0 }\n"
+      "    { \"number\": 1, \"path\": \"tracks/1.pcm\", \"codec\": \"%s\", \"samples\": %d, \"loop\": %lu }\n"
       "  ]\n"
       "}\n", version,
       zst ? "data.msu.zst" : "data.msu", zst ? "zstd-seekable" : "raw", DATA_SIZE,
-      track_codec, TRACK_FRAMES);
+      track_codec, TRACK_FRAMES, loop);
 
    zip_begin(&z, path);
    zip_add(&z, "manifest.json", (const unsigned char*)manifest, (unsigned long)strlen(manifest));
@@ -589,6 +736,52 @@ static void check_hive_session(const char *how)
    check(plays_dc(TRACK_L, TRACK_R), what);
 }
 
+/* Plays the split track and checks where its loop lands. Returns the hash
+   of 120 frames of audio from power-on, for comparing PCM against FLAC. */
+static unsigned long split_session(const char *how)
+{
+   char          what[128];
+   unsigned long whole, before, after;
+   void         *state;
+   size_t        state_size;
+
+   audio_reset();
+   run_frames(2);
+   whole = audio_hash;                   /* hash continues across windows */
+   sprintf(what, "%s: track 1 plays with no error", how);
+   check(wram[0x09] == (0x02 | 0x10 | 0x20), what);
+
+   /* 44100 frames is 1 s, about 60 video frames. The first half lasts
+      ~30 frames; after the first pass the loop repeats the second half. */
+   audio_min_l = 40000;
+   run_frames(18);                       /* frames 3-20: first half */
+   sprintf(what, "%s: first half plays first", how);
+   check(audio_min_l > 0, what);
+   run_frames(80);                       /* through the end and the loop */
+   audio_max_l = -40000;
+   run_frames(20);                       /* frames 101-120: looped half */
+   sprintf(what, "%s: loop lands on the loop point", how);
+   check(audio_max_l < 0, what);
+   whole = audio_hash;
+
+   /* A save state mid-track replays identically: the decoder seeks back
+      to the saved position, and on through the next loop. */
+   state_size = core.serialize_size();
+   state      = malloc(state_size);
+   core.serialize(state, state_size);
+   audio_hash = 2166136261UL;
+   run_frames(40);
+   before = audio_hash;
+   core.unserialize(state, state_size);
+   audio_hash = 2166136261UL;
+   run_frames(40);
+   after = audio_hash;
+   free(state);
+   sprintf(what, "%s: save state reload replays identically", how);
+   check(before == after, what);
+   return whole;
+}
+
 int main(int argc, char **argv)
 {
    unsigned char *hive;
@@ -600,11 +793,13 @@ int main(int argc, char **argv)
       return 1;
    }
 
-   hive_write(HIVE_PATH, 1, "pcm", DATA_RAW);
-   hive_write(BROKEN_PATH, 99, "pcm", DATA_RAW);
-   hive_write(FUTURE_PATH, 1, "vorbis", DATA_RAW);
-   hive_write(ZSTD_PATH, 1, "pcm", DATA_ZSTD);
-   hive_write(BADZSTD_PATH, 1, "pcm", DATA_ZSTD_BAD_TABLE);
+   hive_write(HIVE_PATH, 1, "pcm", DATA_RAW, SHAPE_DC);
+   hive_write(BROKEN_PATH, 99, "pcm", DATA_RAW, SHAPE_DC);
+   hive_write(FUTURE_PATH, 1, "vorbis", DATA_RAW, SHAPE_DC);
+   hive_write(ZSTD_PATH, 1, "pcm", DATA_ZSTD, SHAPE_DC);
+   hive_write(BADZSTD_PATH, 1, "pcm", DATA_ZSTD_BAD_TABLE, SHAPE_DC);
+   hive_write(SPLIT_PCM, 1, "pcm", DATA_RAW, SHAPE_SPLIT);
+   hive_write(SPLIT_FLAC, 1, "flac", DATA_ZSTD, SHAPE_SPLIT);
    remove(LOOSE_PATH);
 
    core_open(argv[1]);
@@ -636,6 +831,23 @@ int main(int argc, char **argv)
    check(load(ZSTD_PATH, NULL, 0), "hive with a zstd data file loads");
    check_hive_session("zstd data");
    core.unload_game();
+
+   /* Loops and save states, then FLAC against the same track as PCM. */
+   {
+      unsigned long pcm_hash, flac_hash;
+
+      check(load(SPLIT_PCM, NULL, 0), "split-track PCM hive loads");
+      pcm_hash = split_session("PCM");
+      core.unload_game();
+
+      last_message[0] = '\0';
+      check(load(SPLIT_FLAC, NULL, 0), "split-track FLAC hive loads");
+      check(last_message[0] == '\0', "no warning on screen for a FLAC hive");
+      flac_hash = split_session("FLAC");
+      core.unload_game();
+
+      check(pcm_hash == flac_hash, "FLAC track output is identical to PCM");
+   }
 
    /* A damaged seek table is refused at load rather than feeding the game
       wrong bytes later. */
@@ -688,6 +900,8 @@ int main(int argc, char **argv)
    remove(FUTURE_PATH);
    remove(ZSTD_PATH);
    remove(BADZSTD_PATH);
+   remove(SPLIT_PCM);
+   remove(SPLIT_FLAC);
 
    if (failures)
    {

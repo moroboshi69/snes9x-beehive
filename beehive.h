@@ -45,8 +45,10 @@ struct beehive_track
 	int		entry;		/* zip entry index */
 };
 
-/* Reader for the MSU-1 data file; private to beehive.c. */
+/* Readers for the MSU-1 data file and the playing track; private to
+   beehive.c. */
 struct beehive_data;
+struct beehive_audio;
 
 struct beehive
 {
@@ -64,6 +66,7 @@ struct beehive
 
 	struct beehive_track	*tracks;	/* sorted by number */
 	int			 track_count;
+	struct beehive_audio	*audio;		/* decoder for compressed tracks, or NULL */
 
 	char			 title[256];
 };
@@ -96,6 +99,18 @@ int  beehive_data_supported (const struct beehive *hv);
    if the pack is damaged there. Allocates nothing: every buffer is sized when
    the hive is opened. */
 uint32_t beehive_data_read (struct beehive *hv, uint32_t offset, uint8_t *out, uint32_t len);
+
+/* Compressed tracks (FLAC) are presented to MSU-1 as the .pcm file they were
+   made from: an 8-byte "MSU1" + loop header, then 4 bytes per stereo frame,
+   so a track's size is 8 + samples * 4 and every offset means what it means
+   in the original. One track is open at a time.
+
+   open returns FALSE if the track can't be decoded. read returns the bytes
+   read (fewer only at the end). Neither allocates: the decoder runs in memory
+   sized when the hive was opened. */
+int      beehive_track_open  (struct beehive *hv, const struct beehive_track *t);
+void     beehive_track_close (struct beehive *hv);
+uint32_t beehive_track_read  (struct beehive *hv, uint32_t offset, uint8_t *out, uint32_t len);
 
 /* The hive MSU-1 reads companion files from, or NULL. Set by the libretro
    layer around content load/unload. */

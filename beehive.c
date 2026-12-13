@@ -11,6 +11,7 @@
 
 #define ZSTD_STATIC_LINKING_ONLY	/* ZSTD_initStaticDCtx, ZSTD_estimateDCtxSize */
 #include "deps/zstd/lib/zstd.h"
+#include "beehive_flac.h"
 
 #define MANIFEST_NAME		"manifest.json"
 #define MANIFEST_MAX		(4 * 1024 * 1024)
@@ -46,6 +47,40 @@ struct beehive_data
 	long		 cached;	/* frame index held in `frame`, or -1 */
 	void		*dctx_mem;
 	ZSTD_DCtx	*dctx;
+};
+
+/* Decoder for the playing compressed track.
+
+   dr_flac allocates when a stream opens, and tracks open during play, so it
+   gets a bump allocator over one block sized at hive open: every FLAC track
+   is opened once then, with the allocator counting instead of serving, and
+   the largest need wins. Frees are no-ops; each track open starts the block
+   over. */
+#define AUDIO_BLOCK	4096		/* frames decoded per refill */
+#define ARENA_ALIGN	16
+
+struct beehive_audio
+{
+	struct zip_file			 zf;		/* the track's entry */
+	uint32_t			 pos;		/* stream position for dr_flac */
+	uint32_t			 size;
+	drflac				*flac;
+	const struct beehive_track	*track;
+	uint8_t				 open;
+
+	drflac_allocation_callbacks	 alloc;
+	uint8_t				*arena;
+	size_t				 arena_size;
+	size_t				 arena_used;
+	uint8_t				 measuring;	/* count, serve from malloc */
+	size_t				 arena_peak;
+
+	/* Decoded frames [cache_start, cache_start + cache_count). dec_pos is
+	   the decoder's next frame, so a sequential refill never seeks. */
+	int16_t				 cache[AUDIO_BLOCK * 2];
+	uint32_t			 cache_start;
+	uint32_t			 cache_count;
+	uint32_t			 dec_pos;
 };
 
 static struct beehive	*active_hive = NULL;
@@ -534,6 +569,280 @@ uint32_t beehive_data_read (struct beehive *hv, uint32_t offset, uint8_t *out, u
 	return (done);
 }
 
+/* ---- compressed tracks ---------------------------------------------------- */
+
+static size_t arena_round (size_t sz)
+{
+	return ((sz + ARENA_ALIGN - 1) & ~(size_t) (ARENA_ALIGN - 1));
+}
+
+/* Each block carries its size in an ARENA_ALIGN-byte header, for realloc. */
+static void *arena_malloc (size_t sz, void *ud)
+{
+	struct beehive_audio	*a    = (struct beehive_audio *) ud;
+	size_t			 need = ARENA_ALIGN + arena_round(sz);
+	uint8_t			*p;
+
+	if (a->measuring)
+	{
+		p = (uint8_t *) malloc(need);
+		if (!p)
+			return (NULL);
+		a->arena_used += need;
+		if (a->arena_used > a->arena_peak)
+			a->arena_peak = a->arena_used;
+	}
+	else
+	{
+		if (need > a->arena_size - a->arena_used)
+			return (NULL);
+		p = a->arena + a->arena_used;
+		a->arena_used += need;
+	}
+	memcpy(p, &sz, sizeof(sz));
+	return (p + ARENA_ALIGN);
+}
+
+static void arena_free (void *ptr, void *ud)
+{
+	struct beehive_audio	*a = (struct beehive_audio *) ud;
+
+	if (ptr && a->measuring)
+		free((uint8_t *) ptr - ARENA_ALIGN);
+}
+
+static void *arena_realloc (void *ptr, size_t sz, void *ud)
+{
+	void	*np;
+	size_t	 old;
+
+	if (!ptr)
+		return (arena_malloc(sz, ud));
+	np = arena_malloc(sz, ud);
+	if (!np)
+		return (NULL);
+	memcpy(&old, (uint8_t *) ptr - ARENA_ALIGN, sizeof(old));
+	memcpy(np, ptr, old < sz ? old : sz);
+	arena_free(ptr, ud);
+	return (np);
+}
+
+static size_t flac_on_read (void *ud, void *out, size_t n)
+{
+	struct beehive_audio	*a = (struct beehive_audio *) ud;
+	uint32_t		 got;
+
+	if (n > a->size - a->pos)
+		n = a->size - a->pos;
+	got = zip_file_read(&a->zf, a->pos, (uint8_t *) out, (uint32_t) n);
+	a->pos += got;
+	return (got);
+}
+
+static drflac_bool32 flac_on_seek (void *ud, int offset, drflac_seek_origin origin)
+{
+	struct beehive_audio	*a = (struct beehive_audio *) ud;
+	int64_t			 base, to;
+
+	switch (origin)
+	{
+		case DRFLAC_SEEK_SET: base = 0;       break;
+		case DRFLAC_SEEK_CUR: base = a->pos;  break;
+		case DRFLAC_SEEK_END: base = a->size; break;
+		default:              return (DRFLAC_FALSE);
+	}
+	to = base + offset;
+	if (to < 0 || to > (int64_t) a->size)
+		return (DRFLAC_FALSE);
+	a->pos = (uint32_t) to;
+	return (DRFLAC_TRUE);
+}
+
+static drflac_bool32 flac_on_tell (void *ud, drflac_int64 *cursor)
+{
+	*cursor = ((struct beehive_audio *) ud)->pos;
+	return (DRFLAC_TRUE);
+}
+
+/* Opens the track's stream in the arena (or counting, when measuring). */
+static int audio_start (struct beehive *hv, struct beehive_audio *a, const struct beehive_track *t)
+{
+	if (!zip_file_open(&a->zf, &hv->ar, t->entry))
+		return (0);
+	a->pos        = 0;
+	a->size       = zip_file_size(&a->zf);
+	a->arena_used = 0;
+	a->flac       = drflac_open(flac_on_read, flac_on_seek, flac_on_tell, a, &a->alloc);
+	if (!a->flac)
+	{
+		zip_file_close(&a->zf);
+		return (0);
+	}
+	return (1);
+}
+
+static void audio_stop (struct beehive_audio *a)
+{
+	if (a->flac)
+		drflac_close(a->flac);
+	a->flac = NULL;
+	zip_file_close(&a->zf);
+}
+
+/* Checks every FLAC track and sizes the decoder's memory. */
+static int audio_setup (struct beehive *hv, char *err, size_t err_size)
+{
+	struct beehive_audio	*a;
+	int			 i, any = 0;
+
+	for (i = 0; i < hv->track_count; i++)
+		if (hv->tracks[i].codec == BEEHIVE_CODEC_FLAC)
+			any = 1;
+	if (!any)
+		return (1);
+
+	a = (struct beehive_audio *) calloc(1, sizeof(*a));
+	if (!a)
+		return (set_err(err, err_size, "out of memory"), 0);
+	a->alloc.pUserData = a;
+	a->alloc.onMalloc  = arena_malloc;
+	a->alloc.onRealloc = arena_realloc;
+	a->alloc.onFree    = arena_free;
+	a->measuring       = 1;
+	hv->audio          = a;
+
+	for (i = 0; i < hv->track_count; i++)
+	{
+		const struct beehive_track	*t = &hv->tracks[i];
+		int				 ok;
+
+		if (t->codec != BEEHIVE_CODEC_FLAC)
+			continue;
+		if (!audio_start(hv, a, t))
+			return (set_err(err, err_size, "a FLAC track can't be decoded"), 0);
+		ok = a->flac->channels == 2 && a->flac->sampleRate == 44100 &&
+		     a->flac->bitsPerSample == 16;
+		/* Seeking may allocate too; include it in the measurement. */
+		if (ok && t->samples > 0)
+			ok = drflac_seek_to_pcm_frame(a->flac, t->samples - 1) &&
+			     drflac_seek_to_pcm_frame(a->flac, 0);
+		audio_stop(a);
+		if (!ok)
+			return (set_err(err, err_size, "FLAC tracks must be 44.1 kHz stereo 16-bit"), 0);
+	}
+
+	a->arena_size = a->arena_peak + 4 * ARENA_ALIGN;
+	a->arena      = (uint8_t *) malloc(a->arena_size);
+	a->measuring  = 0;
+	if (!a->arena)
+		return (set_err(err, err_size, "out of memory"), 0);
+	return (1);
+}
+
+static void audio_free (struct beehive_audio *a)
+{
+	if (!a)
+		return;
+	if (a->open)
+		audio_stop(a);
+	free(a->arena);
+	free(a);
+}
+
+int beehive_track_open (struct beehive *hv, const struct beehive_track *t)
+{
+	struct beehive_audio	*a = hv ? hv->audio : NULL;
+
+	if (!a || !t || t->codec != BEEHIVE_CODEC_FLAC)
+		return (0);
+	beehive_track_close(hv);
+	if (!audio_start(hv, a, t))
+		return (0);
+	a->track       = t;
+	a->cache_start = 0;
+	a->cache_count = 0;
+	a->dec_pos     = 0;
+	a->open        = 1;
+	return (1);
+}
+
+void beehive_track_close (struct beehive *hv)
+{
+	struct beehive_audio	*a = hv ? hv->audio : NULL;
+
+	if (!a || !a->open)
+		return;
+	audio_stop(a);
+	a->open  = 0;
+	a->track = NULL;
+}
+
+/* Fills the cache with AUDIO_BLOCK frames (fewer at the end) from frame. A
+   decoder that comes up short is padded with silence so the track keeps the
+   length the manifest gives it. */
+static void audio_fill (struct beehive_audio *a, uint32_t frame)
+{
+	uint32_t		want = a->track->samples - frame;
+	drflac_uint64		got  = 0;
+
+	if (want > AUDIO_BLOCK)
+		want = AUDIO_BLOCK;
+	if (frame == a->dec_pos || drflac_seek_to_pcm_frame(a->flac, frame))
+		got = drflac_read_pcm_frames_s16(a->flac, want, a->cache);
+	if (got < want)
+		memset(a->cache + got * 2, 0, (size_t) (want - got) * 4);
+	a->cache_start = frame;
+	a->cache_count = want;
+	a->dec_pos     = (got == want) ? frame + want : 0xFFFFFFFFu;
+}
+
+uint32_t beehive_track_read (struct beehive *hv, uint32_t offset, uint8_t *out, uint32_t len)
+{
+	struct beehive_audio		*a = hv ? hv->audio : NULL;
+	const struct beehive_track	*t;
+	uint64_t			 size;
+	uint32_t			 done = 0;
+
+	if (!a || !a->open)
+		return (0);
+	t    = a->track;
+	size = 8 + (uint64_t) t->samples * 4;
+	if (offset >= size)
+		return (0);
+	if (len > size - offset)
+		len = (uint32_t) (size - offset);
+
+	/* The header the original .pcm had. */
+	while (done < len && offset + done < 8)
+	{
+		uint32_t pos = offset + done;
+		out[done++] = (uint8_t) (pos < 4 ? "MSU1"[pos] : (t->loop >> ((pos - 4) * 8)) & 0xFF);
+	}
+
+	while (done < len)
+	{
+		uint32_t	rel   = offset + done - 8;
+		uint32_t	frame = rel / 4;
+		uint32_t	byte  = rel % 4;
+		uint32_t	i;
+
+		if (frame < a->cache_start || frame >= a->cache_start + a->cache_count)
+			audio_fill(a, frame);
+
+		/* Little-endian bytes, as in the .pcm, whatever the host. */
+		for (i = frame - a->cache_start; i < a->cache_count && done < len; i++)
+		{
+			for (; byte < 4 && done < len; byte++)
+			{
+				int16_t v = a->cache[i * 2 + (byte >> 1)];
+				out[done++] = (uint8_t) ((byte & 1) ? ((uint16_t) v >> 8) : ((uint16_t) v & 0xFF));
+			}
+			byte = 0;
+		}
+	}
+	return (done);
+}
+
 int beehive_open (struct beehive *hv, const char *path, char *err, size_t err_size)
 {
 	uint8_t		*manifest;
@@ -575,6 +884,9 @@ int beehive_open (struct beehive *hv, const char *path, char *err, size_t err_si
 	   so reading it during play never allocates. */
 	if (result == BEEHIVE_OK && hv->has_data && !data_open(hv, err, err_size))
 		result = BEEHIVE_BROKEN;
+	/* Likewise the track decoder, after every FLAC track has been checked. */
+	if (result == BEEHIVE_OK && !audio_setup(hv, err, err_size))
+		result = BEEHIVE_BROKEN;
 
 	if (result != BEEHIVE_OK)
 		beehive_close(hv);
@@ -586,6 +898,7 @@ void beehive_close (struct beehive *hv)
 	if (active_hive == hv)
 		active_hive = NULL;
 	data_free(hv->data);
+	audio_free(hv->audio);
 	if (hv->is_open)
 		zip_archive_close(&hv->ar);
 	free(hv->tracks);
@@ -621,9 +934,9 @@ const struct beehive_track *beehive_find_track (const struct beehive *hv, unsign
 
 static int codec_supported (int codec)
 {
-	/* Tracks: uncompressed only so far; FLAC and Vorbis come next. */
-	return (codec == BEEHIVE_CODEC_PCM || codec == BEEHIVE_CODEC_RAW ||
-	        codec == BEEHIVE_CODEC_ZSTD);
+	/* Vorbis comes next. */
+	return (codec == BEEHIVE_CODEC_PCM || codec == BEEHIVE_CODEC_FLAC ||
+	        codec == BEEHIVE_CODEC_RAW || codec == BEEHIVE_CODEC_ZSTD);
 }
 
 int beehive_unsupported_tracks (const struct beehive *hv)

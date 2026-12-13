@@ -34,6 +34,7 @@ struct msu1_src
 	struct zip_file		 pack;
 	uint8_t			 packed;
 	uint8_t			 hive_data;	/* the active .hive's data file */
+	uint8_t			 hive_track;	/* a compressed track of the active .hive */
 	uint32_t		 size;
 };
 
@@ -48,7 +49,7 @@ static uint32_t msu1_src_read (struct msu1_src *src, uint32_t offset, uint8_t *o
 
 /* Kept as the "is it mounted" predicate the rest of the file already reads. */
 #define dataFile   (dataSrc.loose  || dataSrc.packed || dataSrc.hive_data)
-#define audioFile  (audioSrc.loose || audioSrc.packed)
+#define audioFile  (audioSrc.loose || audioSrc.packed || audioSrc.hive_track)
 static char		 msu1_rom_path[PATH_MAX + 1] = { 0 };
 static uint8_t		 msu1_have_path = FALSE;
 
@@ -177,7 +178,10 @@ static void msu1_src_close (struct msu1_src *src)
 		zip_archive_close(&src->pack_ar);
 		src->packed = FALSE;
 	}
-	src->hive_data = FALSE;
+	if (src->hive_track)
+		beehive_track_close(beehive_active());
+	src->hive_data  = FALSE;
+	src->hive_track = FALSE;
 	src->size = 0;
 }
 
@@ -192,6 +196,8 @@ static uint32_t msu1_src_read (struct msu1_src *src, uint32_t offset, uint8_t *o
 		return (zip_file_read(&src->pack, offset, out, len));
 	if (src->hive_data)
 		return (beehive_data_read(beehive_active(), offset, out, len));
+	if (src->hive_track)
+		return (beehive_track_read(beehive_active(), offset, out, len));
 	return (0);
 }
 
@@ -284,6 +290,15 @@ static uint8_t msu1_open_track (unsigned track)
 
 		if (t && t->codec == BEEHIVE_CODEC_PCM)
 			return (msu1_src_open_hive(&audioSrc, t->entry));
+
+		/* Compressed: decoded on the fly, but read through msu1_src_read
+		   exactly like the .pcm it was made from. */
+		if (t && beehive_track_open(hv, t))
+		{
+			audioSrc.hive_track = TRUE;
+			audioSrc.size       = 8 + t->samples * 4;
+			return (TRUE);
+		}
 	}
 
 	return (FALSE);
