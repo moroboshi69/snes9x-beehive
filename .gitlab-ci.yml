@@ -9,7 +9,7 @@
   variables:
     JNI_PATH: libretro
     MAKEFILE_PATH: libretro
-    CORENAME: snes9x
+    CORENAME: snes9x_beehive
 
 # Inclusion templates, required for the build to work
 include:

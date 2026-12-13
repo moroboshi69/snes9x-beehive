@@ -2,9 +2,9 @@
 # runs them against CORE.
 
 ifeq ($(shell uname -s 2>/dev/null),Darwin)
-   CORE ?= ../libretro/snes9x_libretro.dylib
+   CORE ?= ../libretro/snes9x_beehive_libretro.dylib
 else
-   CORE ?= ../libretro/snes9x_libretro.so
+   CORE ?= ../libretro/snes9x_beehive_libretro.so
 endif
 CFLAGS ?= -O2
 CFLAGS += -std=c89 -Wall -Wextra -Werror -Wdeclaration-after-statement -I../libretro

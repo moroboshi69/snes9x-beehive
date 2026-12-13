@@ -1,0 +1,42 @@
+# Software Information
+display_name = "Nintendo - SNES / SFC (Snes9x Beehive)"
+categories = "Emulator"
+authors = "Snes9x Team|Beehive"
+corename = "Snes9x Beehive"
+supported_extensions = "smc|sfc|swc|fig|bs|st|hive"
+license = "Non-commercial"
+permissions = ""
+display_version = "1.63"
+
+# Hardware Information
+manufacturer = "Nintendo"
+systemname = "Super Nintendo Entertainment System"
+systemid = "super_nes"
+
+# Firmware / BIOS
+firmware_count = 2
+firmware0_desc = "BS-X.bin (BS-X - Sore wa Namae o Nusumareta Machi no Monogatari (Japan) (Rev 1))"
+firmware0_path = "BS-X.bin"
+firmware0_opt = "true"
+firmware1_desc = "STBIOS.bin (Sufami Turbo (Japan))"
+firmware1_path = "STBIOS.bin"
+firmware1_opt = "true"
+notes = "(!) BS-X.bin (md5): fed4d8242cfbed61343d53d48432aced|(!) STBIOS.bin (md5): d3a44ba7d42a74d3ac58cb9c14c6a5ca|(!) .hive files are Beehive packs: an MSU-1 game's ROM, data file and compressed audio in one file, made with the Beehive packager."
+
+# Libretro Features
+savestate = "true"
+savestate_features = "deterministic"
+cheats = "true"
+input_descriptors = "true"
+memory_descriptors = "true"
+libretro_saves = "true"
+core_options = "true"
+core_options_version = "1.3"
+load_subsystem = "true"
+supports_no_game = "false"
+database = "Nintendo - Super Nintendo Entertainment System|Nintendo - Sufami Turbo|Nintendo - Satellaview"
+hw_render = "false"
+needs_fullpath = "false"
+disk_control = "false"
+
+description = "Snes9x with Beehive support: plays MSU-1 games from a single .hive pack holding the ROM, the MSU-1 data file and its soundtrack compressed with FLAC or Vorbis, decoded on the fly. Packs are a fraction of the size of loose MSU-1 files, which suits handhelds. Everything else is the stock Snes9x core."
