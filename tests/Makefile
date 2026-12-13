@@ -32,6 +32,16 @@ check: all
 	sh check_symbols.sh ..
 
 clean:
-	rm -f overclock_test overclock_test.exe beehive_test beehive_test.exe
+	rm -f overclock_test overclock_test.exe beehive_test beehive_test.exe fuzz_hive
 
 .PHONY: all check clean
+
+# Sanitizer-built fuzzer for the .hive reader (see fuzz_hive.c); not run by check.
+FUZZ_SRC = ../beehive.c ../beehive_map.c ../json_min.c ../zipfile.c \
+           ../beehive_zstd.c ../beehive_flac.c ../beehive_vorbis.c \
+           $(wildcard ../libretro/libretro-common/*/*.c)
+fuzz: fuzz_hive.c bh_vorbis_fixture.h
+	$(CC) -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+	  -g -O1 -w -I.. -I../libretro -I../libretro/libretro-common/include \
+	  -o fuzz_hive fuzz_hive.c $(FUZZ_SRC)
+
