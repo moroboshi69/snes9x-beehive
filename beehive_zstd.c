@@ -13,6 +13,12 @@
 
 #include "deps/zstd/lib/common/debug.c"
 #include "deps/zstd/lib/common/entropy_common.c"
+/* FSE_isError and HUF_isError are now defined (prefixed). zstd redefines
+   them, and ZSTD_isError, as inline macros further on; drop the prefix
+   macros so that doesn't clash. */
+#undef FSE_isError
+#undef HUF_isError
+#undef ZSTD_isError
 #include "deps/zstd/lib/common/error_private.c"
 #include "deps/zstd/lib/common/fse_decompress.c"
 #include "deps/zstd/lib/common/xxhash.c"
