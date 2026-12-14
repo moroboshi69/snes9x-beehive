@@ -1,3 +1,4 @@
+/* Modified in 2026 by Sean B. Moore: Beehive (.hive) support. */
 #include "libretro.h"
 #include <streams/file_stream.h>
 #include <vfs/vfs_hybrid.h>

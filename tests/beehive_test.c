@@ -1,3 +1,5 @@
+/* Beehive support for Snes9x. Copyright (c) 2026 Sean B. Moore.
+   Released under the same licence as Snes9x (see LICENSE). */
 /* Regression test for Beehive (.hive) content.
  *
  * Writes .hive files (stored zips with a manifest, a generated ROM, an MSU-1

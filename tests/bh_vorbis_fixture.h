@@ -1,3 +1,5 @@
+/* Beehive support for Snes9x. Copyright (c) 2026 Sean B. Moore.
+   Released under the same licence as Snes9x (see LICENSE). */
 /* A one-second Ogg Vorbis track for beehive_test.c (no Vorbis encoder is
    available to the test). 44100 stereo frames at 44.1 kHz: left is
    8000 + 2000 sin(2 pi 220 t) for the first 22050 frames and its negative

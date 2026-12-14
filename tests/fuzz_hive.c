@@ -1,3 +1,5 @@
+/* Beehive support for Snes9x. Copyright (c) 2026 Sean B. Moore.
+   Released under the same licence as Snes9x (see LICENSE). */
 /* Mutation fuzzer for the .hive reader and the three decoders.
 
    Not part of `make check`: it needs a compiler with AddressSanitizer and

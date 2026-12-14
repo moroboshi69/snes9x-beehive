@@ -1,3 +1,5 @@
+/* Beehive support for Snes9x. Copyright (c) 2026 Sean B. Moore.
+   Released under the same licence as Snes9x (see LICENSE). */
 /***********************************************************************************
   Minimal JSON reader. See json_min.h.
  ***********************************************************************************/

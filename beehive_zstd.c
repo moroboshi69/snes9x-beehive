@@ -1,3 +1,5 @@
+/* Beehive support for Snes9x. Copyright (c) 2026 Sean B. Moore.
+   Released under the same licence as Snes9x (see LICENSE). */
 /***********************************************************************************
   The zstd decompressor (deps/zstd), built as one translation unit.
 

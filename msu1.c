@@ -1,3 +1,4 @@
+/* Modified in 2026 by Sean B. Moore: Beehive (.hive) support. */
 /***********************************************************************************
   Snes9x - Portable Super Nintendo Entertainment System (TM) emulator.
 

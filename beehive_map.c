@@ -1,3 +1,5 @@
+/* Beehive support for Snes9x. Copyright (c) 2026 Sean B. Moore.
+   Released under the same licence as Snes9x (see LICENSE). */
 /***********************************************************************************
   Read-only memory mapping of a .hive (see beehive_map.h).
 
